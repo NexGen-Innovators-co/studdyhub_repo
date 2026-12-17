@@ -74,7 +74,9 @@ export async function enhancedFileProcessing(file: any, geminiApiKey: string): P
     const instruction = typeof file.customInstruction === 'string' ? file.customInstruction.trim() : '';
     const locallyExtracted = ['chunk_text', 'enhanced_structured', 'extract_and_chunk', 'enhanced_local_extract']
       .includes(fileConfig.strategy);
-    if (instruction && locallyExtracted && file.content) {
+    // Partial documents are continued by /resume-processing, which appends raw
+    // pages — rewriting just the partial slice here would desync that content.
+    if (instruction && locallyExtracted && file.content && file.processing_status !== 'partial') {
       const response = await callEnhancedGeminiAPI(
         [{
           role: 'user',
@@ -197,8 +199,13 @@ export async function enhancedBatchProcessing(
  * library extraction in enhancedBatchProcessing regardless of size,
  * so this function only handles PDFs via page-chunked extraction.
  *
- * @param firstWindowOnly  When true (LARGE tier), stop after one chunk
- *                         and let the client call /resume-processing.
+ * Each invocation extracts from one open of the PDF only until the
+ * per-invocation CPU budget or content cap is reached, then records a
+ * `pdf_pages` resume cursor for /resume-processing.
+ *
+ * @param firstWindowOnly  When true (LARGE tier), only one budget-sized
+ *                         window is wanted — the same single-pass extraction
+ *                         already guarantees that.
  */
 async function processLargeFileTiered(
   file: any,
@@ -209,8 +216,7 @@ async function processLargeFileTiered(
   file.processing_started_at = new Date().toISOString();
   file.extraction_model_used = 'local_pdfjs';
 
-  const b64         = file.data as string;
-  const totalB64Len = b64.length;
+  const totalB64Len = (file.data as string)?.length ?? 0;
   const fileSizeMB  = Math.round((totalB64Len / 1024 / 1024) * 10) / 10;
 
   console.log(
@@ -222,53 +228,36 @@ async function processLargeFileTiered(
   let isComplete = false;
 
   if (file.mimeType === 'application/pdf') {
-    // Decode the entire buffer once (PDF.js needs the whole file)
-    // but process only PDF_PAGES_PER_CHUNK pages at a time
-    let buffer: Uint8Array | null = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    // Decode the whole file once (pdf.js needs the full document), then extract
+    // pages from a single open until the invocation's CPU budget or content cap
+    // is reached. firstWindowOnly no longer needs its own loop: the budget
+    // already bounds this invocation to one window and returns a resume cursor.
+    let buffer: Uint8Array | null = Uint8Array.from(atob(file.data as string), (c) => c.charCodeAt(0));
     // Free base64 now that we have the buffer
     file.data = null;
-    const { extractPdfTextWithPdfjsChunked } = await import('./documents.ts');
+    const { extractPdfTextForInvocation } = await import('./documents.ts');
 
     const resumeCursor = file.processing_metadata?.resume_cursor;
-    let startPage = resumeCursor?.lastPage ? resumeCursor.lastPage + 1 : 1;
+    const startPage = resumeCursor?.lastPage ? resumeCursor.lastPage + 1 : 1;
 
-    while (true) {
-      const result = await extractPdfTextWithPdfjsChunked(buffer, { startPage });
-      allExtracted.push(result.fullText);
-      windowsProcessed++;
-      startPage = result.lastPageProcessed + 1;
+    const result = await extractPdfTextForInvocation(buffer, { startPage });
+    allExtracted.push(result.fullText);
+    windowsProcessed = 1;
+    isComplete = result.isComplete;
 
-      if (result.isComplete) { isComplete = true; break; }
-
-      // After one chunk in firstWindowOnly mode — stop and queue rest
-      if (firstWindowOnly && windowsProcessed === 1) {
-        file.processing_metadata = {
-          ...(file.processing_metadata ?? {}),
-          resume_cursor: {
-            type: 'pdf_pages',
-            lastPage: result.lastPageProcessed,
-            totalPages: result.totalPages,
-            windowsProcessed,
-          },
-        };
-        break;
-      }
-
-      // Safety: stop if we've already hit the content cap
-      const currentLen = allExtracted.reduce((s, c) => s + c.length, 0);
-      if (currentLen >= ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT) {
-        isComplete = false;
-        file.processing_metadata = {
-          ...(file.processing_metadata ?? {}),
-          resume_cursor: {
-            type: 'pdf_pages',
-            lastPage: result.lastPageProcessed,
-            totalPages: result.totalPages,
-            windowsProcessed,
-          },
-        };
-        break;
-      }
+    // Budget or content cap reached before the last page — persist a cursor so
+    // /resume-processing continues from the next page.
+    if (!isComplete) {
+      file.processing_metadata = {
+        ...(file.processing_metadata ?? {}),
+        resume_cursor: {
+          type: 'pdf_pages',
+          lastPage: result.lastPageProcessed,
+          totalPages: result.totalPages,
+          windowsProcessed: (resumeCursor?.windowsProcessed ?? 0) + 1,
+        },
+        needsResumeProcessing: true,
+      };
     }
 
     // Explicitly release the buffer
@@ -278,7 +267,7 @@ async function processLargeFileTiered(
     // Non-PDF large files: decode to buffer and use local extraction.
     // This handles text-based large files that somehow bypass the local extract set.
     const { extractTextFromZip } = await import('./documents.ts');
-    const buffer = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const buffer = Uint8Array.from(atob(file.data as string), (c) => c.charCodeAt(0));
     file.data = null;
 
     const text = await extractTextFromZip(buffer, file.name);
@@ -291,8 +280,9 @@ async function processLargeFileTiered(
   const cap = ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT;
   let combined = allExtracted.join('\n\n');
   if (combined.length > cap) {
+    // Truncation is not a resume signal by itself: if every page was extracted
+    // the document is complete, just capped (and the DB column caps further).
     combined = combined.slice(0, cap) + '\n\n[CONTENT CAP REACHED]';
-    isComplete = false;
   }
 
   file.content              = combined;

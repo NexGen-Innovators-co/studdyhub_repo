@@ -28,6 +28,17 @@ export const ENHANCED_PROCESSING_CONFIG = {
   PDF_PAGES_PER_CHUNK: 5,
   LARGE_PDF_THRESHOLD: 30,
 
+  // ── PDF extraction CPU budget ──────────────────────────────────────────────
+  // Edge isolates are killed once a single request burns ~2s of CPU. pdf.js
+  // runs in-process (fake worker), so each invocation extracts pages only up to
+  // this deadline, always finishes at least one page, then stops at a page
+  // boundary and returns a resume cursor. /resume-processing drains the rest.
+  PDF_INVOCATION_BUDGET_MS: 400,
+
+  // Gemini accepts PDFs as inline_data inside a ~20MB JSON request; base64
+  // inflates the binary by ~33%, so cap the inline fallback safely below that.
+  GEMINI_INLINE_PDF_MAX_BYTES: 14 * 1024 * 1024,
+
   // ── Tiered memory thresholds (base64 string size) ─────────────────────────
   // SMALL  : full in-memory processing
   // MEDIUM : process first window, save partial, auto-queue continuation

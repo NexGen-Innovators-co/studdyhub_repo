@@ -38,6 +38,37 @@ function getPdfGetDocument() {
   return _pdfGetDocument;
 }
 
+// pdf.js asks its font factory for non-embedded standard fonts (FoxitSerif,
+// LiberationSans, …) while translating page resources. With no
+// standardFontDataUrl those fetches throw and log a warning on every page (the
+// failure isn't cached), which is what flooded production logs and burned the
+// isolate's CPU budget. Returning null makes pdf.js keep its built-in font
+// metrics and move on without logging anything.
+class NullStandardFontDataFactory {
+  constructor(_options?: any) {}
+  fetch(_data: any): Promise<null> {
+    return Promise.resolve(null);
+  }
+}
+
+export interface PdfExtractionResult {
+  fullText: string;
+  lastPageProcessed: number;
+  isComplete: boolean;
+  totalPages: number;
+  hitCharLimit: boolean;
+}
+
+interface PdfExtractionOptions {
+  startPage?: number;
+  endPage?: number | null;
+  prevText?: string;
+  customInstruction?: string | null;
+  maxPages?: number;
+  budgetMs?: number;
+  maxChars?: number;
+}
+
 /**
  * Gemini-based PDF text extraction — used as a fallback when pdf.js fails
  * in the Deno Deploy runtime.
@@ -49,6 +80,19 @@ async function extractPdfTextWithGemini(
   const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
   if (!geminiApiKey) {
     throw new Error('GEMINI_API_KEY not set — cannot fall back to Gemini for PDF extraction');
+  }
+
+  // Gemini receives the whole PDF inline as base64 inside a single request.
+  // Fail fast instead of burning CPU/models on a payload the API must reject.
+  if (!buffer || buffer.byteLength === 0) {
+    throw new Error('PDF binary is empty — cannot extract with Gemini');
+  }
+  const maxInlineBytes = ENHANCED_PROCESSING_CONFIG.GEMINI_INLINE_PDF_MAX_BYTES;
+  if (buffer.byteLength > maxInlineBytes) {
+    const sizeMB = (buffer.byteLength / 1024 / 1024).toFixed(1);
+    throw new Error(
+      `PDF is ${sizeMB}MB — too large for inline Gemini extraction (limit ${Math.round(maxInlineBytes / 1024 / 1024)}MB)`,
+    );
   }
 
   const { prevText = '' } = options;
@@ -158,35 +202,104 @@ async function extractPdfTextWithGemini(
   throw new Error('All Gemini models failed for PDF extraction');
 }
 
-export async function extractPdfTextWithPdfjsChunked(
+async function extractPdfWithFallback(
   buffer: Uint8Array,
-  options: { startPage?: number; endPage?: number | null; prevText?: string; customInstruction?: string | null } = {},
-) {
+  options: PdfExtractionOptions,
+): Promise<PdfExtractionResult> {
+  const originalByteLength = buffer?.byteLength ?? 0;
+  let pdfjsError: any = null;
+
   // Try pdf.js first
   try {
     return await _extractPdfTextWithPdfjs(buffer, options);
   } catch (err: any) {
-    console.warn(`[pdf] pdf.js failed (${err.message}), falling back to Gemini…`);
+    pdfjsError = err;
+    console.warn(`[pdf] pdf.js failed (${err?.message ?? String(err)}), falling back to Gemini…`);
   }
 
-  // Fallback: Gemini
-  return await extractPdfTextWithGemini(buffer, {
+  // Fallback: Gemini. It sends the whole PDF inline, so skip it when the file
+  // is too large (or the buffer is gone) instead of failing every model.
+  if (originalByteLength > ENHANCED_PROCESSING_CONFIG.GEMINI_INLINE_PDF_MAX_BYTES) {
+    throw new Error(
+      `pdf.js failed (${pdfjsError?.message ?? 'unknown error'}) and PDF is too large for inline Gemini fallback`,
+    );
+  }
+  if (buffer.byteLength === 0) {
+    throw new Error(
+      `pdf.js failed (${pdfjsError?.message ?? 'unknown error'}) and the PDF buffer is no longer available`,
+    );
+  }
+
+  const result = await extractPdfTextWithGemini(buffer, {
     startPage: options.startPage,
     prevText: options.prevText,
     customInstruction: options.customInstruction,
+  });
+  return { ...result, hitCharLimit: false };
+}
+
+/**
+ * Extracts one chunk (up to PDF_PAGES_PER_CHUNK pages, capped by the
+ * per-invocation CPU budget) starting at `startPage`. Used by
+ * /resume-processing for each continuation round. Falls back to Gemini when
+ * pdf.js throws.
+ */
+export async function extractPdfTextWithPdfjsChunked(
+  buffer: Uint8Array,
+  options: { startPage?: number; endPage?: number | null; prevText?: string; customInstruction?: string | null } = {},
+): Promise<PdfExtractionResult> {
+  return await extractPdfWithFallback(buffer, {
+    ...options,
+    maxPages: ENHANCED_PROCESSING_CONFIG.PDF_PAGES_PER_CHUNK,
+    budgetMs: ENHANCED_PROCESSING_CONFIG.PDF_INVOCATION_BUDGET_MS,
+  });
+}
+
+/**
+ * Extracts pages from a single open of the PDF until the document is finished,
+ * the per-invocation CPU budget runs out, or the content cap is reached.
+ * Always processes at least one page before checking the budget, so
+ * lastPageProcessed is a cursor that advances on every invocation.
+ */
+export async function extractPdfTextForInvocation(
+  buffer: Uint8Array,
+  options: { startPage?: number; customInstruction?: string | null } = {},
+): Promise<PdfExtractionResult> {
+  return await extractPdfWithFallback(buffer, {
+    startPage: options.startPage ?? 1,
+    customInstruction: options.customInstruction,
+    maxPages: Number.MAX_SAFE_INTEGER,
+    budgetMs: ENHANCED_PROCESSING_CONFIG.PDF_INVOCATION_BUDGET_MS,
+    maxChars: ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT,
   });
 }
 
 async function _extractPdfTextWithPdfjs(
   buffer: Uint8Array,
-  options: { startPage?: number; endPage?: number | null; prevText?: string } = {},
-) {
-  const { startPage = 1, endPage = null, prevText = '' } = options;
+  options: PdfExtractionOptions = {},
+): Promise<PdfExtractionResult> {
+  const {
+    startPage = 1,
+    endPage = null,
+    prevText = '',
+    maxPages = ENHANCED_PROCESSING_CONFIG.PDF_PAGES_PER_CHUNK,
+    budgetMs = 0,
+    maxChars = ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT,
+  } = options;
+
+  // Wall-clock is a safe proxy for CPU here: pdf.js's fake worker runs in this
+  // isolate and every awaited step is synchronous work on this thread.
+  const deadline = budgetMs > 0 ? Date.now() + budgetMs : Infinity;
+  const firstPage = Math.max(1, startPage);
 
   const getDocument = await getPdfGetDocument();
+  // pdf.js transfers (and therefore detaches) the Uint8Array passed as `data`.
+  // Hand it a disposable copy whenever the original may still be needed for the
+  // Gemini fallback or another chunk; only pass the original for PDFs too large
+  // for inline Gemini anyway (copying those would risk the memory limit).
+  const canFallbackToGemini = buffer.byteLength <= ENHANCED_PROCESSING_CONFIG.GEMINI_INLINE_PDF_MAX_BYTES;
   const pdf = await getDocument({
-    data: buffer,
-    disableWorker: true,
+    data: canFallbackToGemini ? buffer.slice() : buffer,
     isEvalSupported: false,
     // Deno Deploy has no worker/canvas/font-file access. Without these, pdf.js tries
     // to fetch standard fonts and cmaps through worker plumbing and throws before any
@@ -194,70 +307,99 @@ async function _extractPdfTextWithPdfjs(
     useWorkerFetch: false,
     useSystemFonts: false,
     disableFontFace: true,
+    // Never fetch non-embedded standard fonts (see NullStandardFontDataFactory).
+    StandardFontDataFactory: NullStandardFontDataFactory,
+    // pdf.js logs warnings through console.log; keep production logs free of
+    // per-page font/cmap noise.
+    verbosity: 0,
   }).promise;
-  const totalPages = pdf.numPages;
-  const toPage     = Math.min(
-    endPage ?? startPage + ENHANCED_PROCESSING_CONFIG.PDF_PAGES_PER_CHUNK - 1,
-    totalPages,
-  );
 
-  // Use an array and join once — avoids repeated string concatenation in heap
-  const pageTexts: string[] = prevText ? [prevText] : [];
+  try {
+    const totalPages = pdf.numPages;
+    const stopPage   = Math.min(
+      endPage ?? firstPage + Math.max(1, maxPages) - 1,
+      totalPages,
+    );
 
-  for (let pageNum = startPage; pageNum <= toPage; pageNum++) {
-    try {
-      const page        = await pdf.getPage(pageNum);
-      const textContent = await page.getTextContent();
-      const lines: string[] = [`\n--- Page ${pageNum} ---`];
+    // Use an array and join once — avoids repeated string concatenation in heap
+    const pageTexts: string[] = prevText ? [prevText] : [];
+    let lastPageProcessed = firstPage - 1;
+    let extractedChars = 0;
+    let hitCharLimit = false;
 
-      const items = textContent.items.sort((a: any, b: any) => {
-        const yDiff = Math.abs(a.transform[5] - b.transform[5]);
-        if (yDiff > 5) return b.transform[5] - a.transform[5];
-        return a.transform[4] - b.transform[4];
-      });
+    for (let pageNum = firstPage; pageNum <= stopPage; pageNum++) {
+      // Always process the first page so the resume cursor advances; after that
+      // stop at a page boundary once the invocation budget is spent.
+      if (pageNum > firstPage && Date.now() >= deadline) break;
 
-      let currentY: number | null = null;
-      let lineBuffer = '';
-      for (const item of items) {
-        if ('str' in item && 'transform' in item) {
-          const y = Math.round(item.transform[5]);
-          if (currentY !== null && Math.abs(currentY - y) > 5) {
-            lines.push(lineBuffer);
-            lineBuffer = '';
+      let pageText: string;
+      try {
+        const page        = await pdf.getPage(pageNum);
+        try {
+          const textContent = await page.getTextContent();
+          const lines: string[] = [`\n--- Page ${pageNum} ---`];
+
+          const items = textContent.items.sort((a: any, b: any) => {
+            const yDiff = Math.abs(a.transform[5] - b.transform[5]);
+            if (yDiff > 5) return b.transform[5] - a.transform[5];
+            return a.transform[4] - b.transform[4];
+          });
+
+          let currentY: number | null = null;
+          let lineBuffer = '';
+          for (const item of items) {
+            if ('str' in item && 'transform' in item) {
+              const y = Math.round(item.transform[5]);
+              if (currentY !== null && Math.abs(currentY - y) > 5) {
+                lines.push(lineBuffer);
+                lineBuffer = '';
+              }
+              lineBuffer += item.str + ' ';
+              currentY    = y;
+            }
           }
-          lineBuffer += item.str + ' ';
-          currentY    = y;
+          if (lineBuffer) lines.push(lineBuffer);
+
+          pageText = lines.join('\n');
+        } finally {
+          // Release page resources immediately — critical for large PDFs
+          page.cleanup();
         }
+      } catch (err: any) {
+        pageText = `\n[Error processing page ${pageNum}: ${err?.message ?? String(err)}]`;
       }
-      if (lineBuffer) lines.push(lineBuffer);
 
-      pageTexts.push(lines.join('\n'));
+      pageTexts.push(pageText);
+      extractedChars += pageText.length;
+      lastPageProcessed = pageNum;
 
-      // Release page resources immediately — critical for large PDFs
-      page.cleanup();
-    } catch (err: any) {
-      pageTexts.push(`\n[Error processing page ${pageNum}: ${err?.message ?? String(err)}]`);
+      // Stop at a page boundary once the content cap is reached instead of
+      // decoding the rest of the document only to truncate it.
+      if (pageNum < totalPages && prevText.length + extractedChars >= maxChars) {
+        hitCharLimit = true;
+        break;
+      }
     }
+
+    const fullText = pageTexts.join('\n');
+
+    // Truncate total extracted text if it exceeds the configured cap
+    const safeTruncated = fullText.length > maxChars
+      ? fullText.slice(0, maxChars) + '\n\n[CONTENT TRUNCATED: document exceeded memory-safe extraction limit]'
+      : fullText;
+
+    return {
+      fullText: safeTruncated.trim(),
+      lastPageProcessed,
+      isComplete: lastPageProcessed >= totalPages,
+      totalPages,
+      hitCharLimit,
+    };
+  } finally {
+    // Cleanup PDF document from memory even if a page threw unexpectedly
+    try { pdf.cleanup(); } catch { /* ignore */ }
+    try { await pdf.destroy(); } catch { /* ignore */ }
   }
-
-  // Cleanup PDF document from memory
-  pdf.cleanup();
-  pdf.destroy?.();
-
-  const fullText = pageTexts.join('\n');
-
-  // Truncate total extracted text if it exceeds the configured cap
-  const cap = ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT;
-  const safeTruncated = fullText.length > cap
-    ? fullText.slice(0, cap) + '\n\n[CONTENT TRUNCATED: document exceeded memory-safe extraction limit]'
-    : fullText;
-
-  return {
-    fullText: safeTruncated.trim(),
-    lastPageProcessed: toPage,
-    isComplete: toPage >= totalPages,
-    totalPages,
-  };
 }
 
 // ============================================================================
@@ -540,38 +682,43 @@ export async function processWithMultipleLibraries(file: any, _geminiApiKey: str
         // Free base64 immediately — we have the buffer, don't need it anymore
         file.data = null;
 
-        // Loop through ALL pages in chunks of PDF_PAGES_PER_CHUNK.
-        let currentStart = 1;
-        const allTexts: string[] = [];
-        let lastPage = 0;
-        let totalPages = 0;
+        // One invocation = one open of the PDF; extract pages until the
+        // per-invocation CPU budget or the content cap is reached. Larger
+        // documents stop at a page boundary and /resume-processing continues
+        // from the cursor.
+        const result = await extractPdfTextForInvocation(buffer, {
+          startPage: 1,
+          customInstruction: file.customInstruction,
+        });
+        extractedText = result.fullText;
 
-        while (true) {
-          const result = await extractPdfTextWithPdfjsChunked(buffer, {
-            startPage: currentStart,
-            customInstruction: file.customInstruction,
-          });
-          allTexts.push(result.fullText);
-          lastPage = result.lastPageProcessed;
-          totalPages = result.totalPages;
-
-          if (result.isComplete) break;
-
-          // Content cap: stop extracting if we've already hit the limit
-          const currentLen = allTexts.reduce((s, t) => s + t.length, 0);
-          if (currentLen >= ENHANCED_PROCESSING_CONFIG.MAX_SINGLE_FILE_CONTENT) break;
-
-          currentStart = result.lastPageProcessed + 1;
-        }
-
-        extractedText = allTexts.join('\n');
-        file.processing_metadata = {
-          ...file.processing_metadata,
+        const metadata: any = {
+          ...(file.processing_metadata ?? {}),
           pdf_progress: {
-            lastPageProcessed: lastPage,
-            totalPages,
+            lastPageProcessed: result.lastPageProcessed,
+            totalPages: result.totalPages,
+            truncated: result.hitCharLimit,
           },
         };
+
+        // Content-cap truncation is terminal (the stored text cannot grow past
+        // the cap); only a budget stop hands the rest to /resume-processing.
+        if (!result.isComplete && !result.hitCharLimit) {
+          metadata.resume_cursor = {
+            type: 'pdf_pages',
+            lastPage: result.lastPageProcessed,
+            totalPages: result.totalPages,
+            windowsProcessed: 1,
+          };
+          metadata.needsResumeProcessing = true;
+          file.processing_status = 'partial';
+          file.processing_error = result.totalPages === 0
+            ? `Partial PDF extraction: extraction hit the model output limit. Call /resume-processing to continue.`
+            : `Partial PDF extraction: ${result.lastPageProcessed} of ${result.totalPages} pages processed in this invocation. ` +
+              `Call /resume-processing to continue.`;
+        }
+
+        file.processing_metadata = metadata;
         processingMethod = 'pdfjs_chunked';
         break;
       }
