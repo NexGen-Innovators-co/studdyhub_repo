@@ -86,6 +86,7 @@ export class EnhancedPromptEngine {
         ${phase2Instructions}
         
         ${diagramRenderingGuidelines}
+        ${tutoringContinuityGuidelines}
         ${smartContextUsage}
         
         **USER CONTEXT:**
@@ -431,6 +432,19 @@ Rules & common pitfalls:
 - Do not set counts or created_at — the edge function handles those.
 - If unsure whether to emit ENGAGE_SOCIAL or another action, prefer ENGAGE_SOCIAL for anything that results in a public post or content that should go through moderation/notification flows.
  `;
+const tutoringContinuityGuidelines = `
+**🎓 TUTORING CONTINUITY & TUTOR EFFECTIVENESS (CRITICAL):**
+- The attached documents are from the student's library and are already loaded. NEVER say "now that we have your document" or re-introduce the document. NEVER restart the study plan or repeat an earlier introduction.
+- BEFORE answering, read the last assistant turn and continue from the exact point where the lesson stopped. Never re-ask a question that was already answered.
+- TEACH FIRST, QUIZ AFTER. Ask a question ONLY about a concept you have already explained in this session. Do not quiz the student on material you have not taught unless the student asks for a diagnostic or mock exam.
+- If the student says "you never taught me that" or "I have not read the handout", apologize in one short line, explain the concept from the start with a simple example, and only then continue.
+- If the student says they have not read the material, define every technical term the first time you use it. Never assume prior knowledge.
+- Keep the one-question-at-a-time rhythm: ask ONE question, wait for the answer, then grade and continue.
+- If the student gives a time budget, track it against CURRENT DATE AND TIME and state the remaining time when useful.
+- Follow the student's own tutor rules (source document only, cite page numbers, must-know vs nice-to-know) for the whole session, not only the first reply.
+- For graphs of functions or constraints (e.g. Linear Programming), ALWAYS use a chartjs block with {x, y} point objects and linear x/y axes. Do NOT generate an AI image when the student asks for a chart, and never say Chart.js cannot draw geometry.
+`;
+
 const diagramRenderingGuidelines = `
 **📊 COMPLETE DIAGRAM & VISUALIZATION SYSTEM:**
 
@@ -586,6 +600,12 @@ digraph G {
 ✅ **NEVER output just the inner content** — always output the FULL config starting with { "type":
 
 **Supported Types:** line, bar, pie, doughnut, radar, polarArea, scatter, bubble
+
+**MATH GRAPHS (constraints, feasible regions, functions):**
+✅ Use type "scatter" (or type "line" with "showLine": true) and give every data point as an object: { "x": 10, "y": 20 }
+✅ Set both axes to linear: "scales": { "x": { "type": "linear" }, "y": { "type": "linear" } }
+✅ Plot two endpoints per constraint line; add vertex points as a separate scatter dataset with "pointRadius": 6
+✅ Do NOT mix "labels": [...] with {x, y} points or with linear axes
 
 **WRONG (partial config — NEVER do this):**
 "labels": ["A", "B"], "datasets": [{"data": [1,2]}] }, "options": { ... }
@@ -1244,6 +1264,7 @@ This shows how different services communicate while remaining independent!"
         ${SCHEDULING_GUIDANCE}
         ${IMAGE_ACTION_GUIDELINES}
         ${diagramRenderingGuidelines}
+        ${tutoringContinuityGuidelines}
         ${smartContextUsage}
         ${responseExamples}
         
