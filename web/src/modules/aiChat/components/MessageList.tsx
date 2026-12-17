@@ -636,42 +636,44 @@ export const MessageList = memo(({
                     )}
                     aria-label={isUserMessage ? `User message: ${message.content}` : `Assistant message: ${message.content}`}
                 >
-                    {message.role === 'assistant' && isSpeaking && speakingMessageId === message.id ? (
-                        <>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={isPaused ? resumeSpeech : pauseSpeech}
-                                className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-yellow-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-yellow-400 dark:hover:bg-gray-700"
-                                title={isPaused ? "Resume speech" : "Pause speech"}
-                            >
-                                {isPaused ? <Volume2 className="h-3 w-3 sm:h-4 sm:w-4" /> : <Pause className="h-3 w-3 sm:h-4 sm:w-4" />}
-                            </Button>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={stopSpeech}
-                                className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-red-400 dark:hover:bg-gray-700"
-                                title="Stop speech"
-                            >
-                                <Square className="h-3 w-3 sm:h-4 sm:w-4" />
-                            </Button>
-                        </>
-                    ) : (message.role === 'assistant' && !isSpeaking && !message.isLoading && !(message.id.startsWith('optimistic-ai-') && !message.content) &&
-                        <>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() => speakMessage(message.id, message.content)}
-                                className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-green-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-green-400 dark:hover:bg-gray-700"
-                                title="Speak message"
-                            >
-                                <Volume2 className="h-3 w-3 sm:h-4 sm:w-4" />
-                            </Button>
-                        </>
-                    )}
-
                     <div className={cn('flex flex-col flex-1 min-w-0', isUserMessage ? 'items-end' : 'items-start')}>
+                        {!isUserMessage && message.content && !message.isLoading && !(message.id.startsWith('optimistic-ai-') && !message.content) && (
+                            <div className="flex items-center gap-1 mb-1">
+                                {isSpeaking && speakingMessageId === message.id ? (
+                                    <>
+                                        <Button
+                                            variant="ghost"
+                                            size="icon"
+                                            onClick={isPaused ? resumeSpeech : pauseSpeech}
+                                            className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-yellow-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-yellow-400 dark:hover:bg-gray-700"
+                                            title={isPaused ? "Resume speech" : "Pause speech"}
+                                        >
+                                            {isPaused ? <Volume2 className="h-3 w-3 sm:h-4 sm:w-4" /> : <Pause className="h-3 w-3 sm:h-4 sm:w-4" />}
+                                        </Button>
+                                        <Button
+                                            variant="ghost"
+                                            size="icon"
+                                            onClick={stopSpeech}
+                                            className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-red-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-red-400 dark:hover:bg-gray-700"
+                                            title="Stop speech"
+                                        >
+                                            <Square className="h-3 w-3 sm:h-4 sm:w-4" />
+                                        </Button>
+                                    </>
+                                ) : !isSpeaking ? (
+                                    <Button
+                                        variant="ghost"
+                                        size="icon"
+                                        onClick={() => speakMessage(message.id, message.content)}
+                                        className="h-5 w-5 sm:h-6 sm:w-6 rounded-full text-slate-400 hover:text-green-500 hover:bg-slate-100 dark:text-gray-400 dark:hover:text-green-400 dark:hover:bg-gray-700"
+                                        title="Speak message"
+                                    >
+                                        <Volume2 className="h-3 w-3 sm:h-4 sm:w-4" />
+                                    </Button>
+                                ) : null}
+                            </div>
+                        )}
+
                         {isUserMessage ? (
                             <div className="min-w-0 max-w-lg break-words whitespace-pre-wrap overflow-auto">
                                 {contentToRender}

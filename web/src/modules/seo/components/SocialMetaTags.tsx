@@ -23,7 +23,7 @@ export const SocialMetaTags: React.FC<SocialMetaTagsProps> = ({
     description,
     type = 'website',
     url,
-    image = 'https://studdyhub.vercel.app/og-default.png',
+    image = 'https://studdyhub.vercel.app/screenshots/metaimage.jpg',
     author,
     publishedTime,
     tags = [],
@@ -108,7 +108,7 @@ function generateStructuredData(data: any) {
         "publisher": {
             "@type": "Organization",
             "name": "StuddyHub",
-            "logo": "https://studdyhub.vercel.app/logo.png"
+            "logo": "https://studdyhub.vercel.app/android-chrome-512x512.png"
         }
     };
 

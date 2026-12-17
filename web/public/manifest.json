@@ -1,7 +1,7 @@
 {
-    "name": "StuddyHub - AI-Powered Note Organization for Students",
+    "name": "StuddyHub - AI Study Assistant and Social Learning",
     "short_name": "StuddyHub",
-    "description": "StuddyHub helps students organize their notes and get AI-powered summaries on topics and subjects. Transform your study experience with intelligent note management.",
+    "description": "StuddyHub helps students organize notes, upload documents, record lectures, take quizzes, and learn with an AI study assistant.",
     "start_url": "/",
     "display": "standalone",
     "background_color": "#ffffff",

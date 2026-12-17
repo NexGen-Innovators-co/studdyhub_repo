@@ -51,7 +51,7 @@ function getSEOData(pathname: string) {
         title: 'StuddyHub - AI-Powered Social Learning Platform',
         description: 'Join StuddyHub for AI-powered note organization and social learning features. Connect with students, share knowledge, and study smarter together.',
         type: 'website' as const,
-        image: 'https://studdyhub.vercel.app/og-default.png',
+        image: 'https://studdyhub.vercel.app/screenshots/metaimage.jpg',
         robots: 'index, follow',
         keywords: 'notes, AI summary, student organization, study tools, note management, social learning, collaboration',
     };
@@ -66,7 +66,7 @@ function getSEOData(pathname: string) {
             title: `Study Post | StuddyHub`,
             description: 'Student-shared study notes and insights on StuddyHub social learning platform.',
             type: 'article' as const,
-            image: `https://studdyhub.vercel.app/api/og/post?title=Study+Post`,
+            image: 'https://studdyhub.vercel.app/screenshots/social-light.jpg',
             robots: 'index, follow',
             keywords: 'study notes, student collaboration, learning community',
             structuredData: {
@@ -82,7 +82,7 @@ function getSEOData(pathname: string) {
                 "publisher": {
                     "@type": "Organization",
                     "name": "StuddyHub",
-                    "logo": "https://studdyhub.vercel.app/logo.png"
+                    "logo": "https://studdyhub.vercel.app/android-chrome-512x512.png"
                 }
             }
         };
@@ -94,7 +94,7 @@ function getSEOData(pathname: string) {
             title: `${username}'s Profile | StuddyHub`,
             description: `${username}'s student profile on StuddyHub social learning platform. Connect and collaborate on study materials.`,
             type: 'profile' as const,
-            image: `https://studdyhub.vercel.app/api/og/profile?username=${username}`,
+            image: 'https://studdyhub.vercel.app/screenshots/social-light.jpg',
             robots: 'index, follow',
             keywords: `student profile, ${username}, study partner`,
             structuredData: {
@@ -113,7 +113,7 @@ function getSEOData(pathname: string) {
             title: `Study Group | StuddyHub`,
             description: 'Collaborative study group for students on StuddyHub. Share notes, discuss topics, and learn together.',
             type: 'website' as const,
-            image: `https://studdyhub.vercel.app/api/og/group?title=Study+Group`,
+            image: 'https://studdyhub.vercel.app/screenshots/social-light.jpg',
             robots: 'index, follow',
             keywords: 'study group, collaborative learning, group study',
             structuredData: {
@@ -157,7 +157,7 @@ function getSEOData(pathname: string) {
                 ...defaultData,
                 title: 'Dashboard | StuddyHub',
                 description: 'Your personalized study dashboard with AI-powered insights and progress tracking.',
-                image: 'https://studdyhub.vercel.app/og-dashboard.png',
+                image: 'https://studdyhub.vercel.app/screenshots/dashboard-light.jpg',
                 robots: 'noindex, follow', // Dashboard is user-specific
             };
 
@@ -166,7 +166,7 @@ function getSEOData(pathname: string) {
                 ...defaultData,
                 title: 'Smart Notes | StuddyHub',
                 description: 'Create, organize, and summarize your study notes with AI assistance on StuddyHub.',
-                image: 'https://studdyhub.vercel.app/og-notes.png',
+                image: 'https://studdyhub.vercel.app/screenshots/notes-light.jpg',
                 keywords: 'note taking, AI summarization, study notes, organization',
                 robots: 'noindex, follow',
             };
@@ -176,7 +176,7 @@ function getSEOData(pathname: string) {
                 ...defaultData,
                 title: 'AI Study Assistant | StuddyHub',
                 description: 'Get instant help with your studies from our AI assistant. Ask questions, get explanations, and learn faster.',
-                image: 'https://studdyhub.vercel.app/og-chat.png',
+                image: 'https://studdyhub.vercel.app/screenshots/chat-light.jpg',
                 keywords: 'AI assistant, study help, homework help, learning assistant',
                 robots: 'noindex, follow',
             };
@@ -186,7 +186,7 @@ function getSEOData(pathname: string) {
                 ...defaultData,
                 title: 'Social Learning Network | StuddyHub',
                 description: 'Connect with other students, share study notes, join groups, and collaborate on StuddyHub social learning platform.',
-                image: 'https://studdyhub.vercel.app/og-social.png',
+                image: 'https://studdyhub.vercel.app/screenshots/social-light.jpg',
                 keywords: 'social learning, student network, study groups, collaboration',
                 robots: 'index, follow',
             };
@@ -196,7 +196,7 @@ function getSEOData(pathname: string) {
                 ...defaultData,
                 title: 'Class Recordings | StuddyHub',
                 description: 'Record, transcribe, and summarize your lectures with AI. Turn audio into organized notes automatically.',
-                image: 'https://studdyhub.vercel.app/og-recordings.png',
+                image: 'https://studdyhub.vercel.app/screenshots/recordings-light.jpg',
                 keywords: 'lecture recordings, audio transcription, voice notes, study audio',
                 robots: 'noindex, follow',
             };
@@ -213,7 +213,7 @@ function getSEOData(pathname: string) {
                     "@type": "Organization",
                     "name": "StuddyHub",
                     "url": "https://studdyhub.vercel.app",
-                    "logo": "https://studdyhub.vercel.app/logo.png",
+                    "logo": "https://studdyhub.vercel.app/android-chrome-512x512.png",
                     "sameAs": [
                         "https://twitter.com/studdyhub",
                         "https://www.linkedin.com/company/studdyhub"
@@ -245,7 +245,7 @@ function getSEOData(pathname: string) {
                     "@context": "https://schema.org",
                     "@type": "LocalBusiness",
                     "name": "StuddyHub",
-                    "image": "https://studdyhub.vercel.app/og-default.png",
+                    "image": "https://studdyhub.vercel.app/screenshots/metaimage.jpg",
                     "telephone": "+233271692568",
                     "email": "studdyhubai@gmail.com",
                     "address": {
@@ -265,8 +265,57 @@ function getSEOData(pathname: string) {
                 title: 'Blog | StuddyHub',
                 description: 'Read articles and tips about effective studying, AI in education, and student productivity.',
                 type: 'article' as const,
-                image: 'https://studdyhub.vercel.app/og-blog.png',
+                image: 'https://studdyhub.vercel.app/screenshots/notes-light.jpg',
                 robots: 'index, follow',
+            };
+
+        case '/integrations':
+            return {
+                ...defaultData,
+                title: 'Integrations | StuddyHub',
+                description: 'Connect StuddyHub with the tools you use, including Google Calendar for study planning.',
+                robots: 'index, follow',
+            };
+
+        case '/careers':
+            return {
+                ...defaultData,
+                title: 'Careers | StuddyHub',
+                description: 'Join the StuddyHub team and help students learn smarter with AI.',
+                robots: 'index, follow',
+            };
+
+        case '/api':
+            return {
+                ...defaultData,
+                title: 'API | StuddyHub',
+                description: 'Learn about the StuddyHub API for study tools and integrations.',
+                robots: 'index, follow',
+            };
+
+        case '/documentation-page':
+            return {
+                ...defaultData,
+                title: 'Documentation | StuddyHub',
+                description: 'Read the StuddyHub documentation to set up and use the platform.',
+                robots: 'index, follow',
+            };
+
+        case '/user-guide-page':
+            return {
+                ...defaultData,
+                title: 'User Guide | StuddyHub',
+                description: 'Follow the StuddyHub user guide to use notes, AI chat, documents, quizzes, and social features.',
+                robots: 'index, follow',
+            };
+
+        case '/auth':
+        case '/reset-password':
+            return {
+                ...defaultData,
+                title: 'Sign In | StuddyHub',
+                description: 'Sign in to StuddyHub to access your notes, AI study assistant, and study groups.',
+                robots: 'noindex, follow',
             };
 
         case '/privacy-policy':

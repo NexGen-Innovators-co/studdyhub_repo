@@ -1,28 +1,28 @@
-# public/robots.txt
+# StuddyHub robots.txt
 User-agent: *
 Allow: /
+# Private app pages (login required)
 Disallow: /admin/
-Disallow: /settings/
+Disallow: /settings
+Disallow: /dashboard
+Disallow: /notes
+Disallow: /note/
+Disallow: /chat
+Disallow: /recordings
+Disallow: /schedule
+Disallow: /documents
+Disallow: /quizzes
+Disallow: /flashcards
+Disallow: /library
+Disallow: /notebooks
+Disallow: /analytics
+Disallow: /podcasts
+Disallow: /podcast/
+Disallow: /educator
+Disallow: /subscription
+Disallow: /reset-password
+Disallow: /calendar-callback
+Disallow: /join/
 Disallow: /api/private/
 
 Sitemap: https://studdyhub.vercel.app/sitemap.xml
-
-# SEO Crawl Delays
-Crawl-delay: 2
-
-# Special Bots
-User-agent: Googlebot
-Allow: /
-Crawl-delay: 1
-
-User-agent: Bingbot
-Allow: /
-Crawl-delay: 2
-
-User-agent: Twitterbot
-Allow: /
-Disallow: /api/
-
-User-agent: FacebookExternalHit
-Allow: /
-Disallow: /api/
