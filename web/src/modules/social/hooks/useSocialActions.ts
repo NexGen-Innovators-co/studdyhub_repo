@@ -648,14 +648,17 @@ export const useSocialActions = (
 
   const sharePost = async (post: SocialPostWithDetails) => {
     try {
-      await supabase
-        .from('social_posts')
-        .update({ shares_count: (post.shares_count || 0) + 1 })
-        .eq('id', post.id);
+      // Use the SECURITY DEFINER RPC so non-authors can increment the counter.
+      // A direct UPDATE on social_posts is blocked by RLS for other users' posts.
+      const { error } = await supabase.rpc('increment_post_shares', { p_post_id: post.id });
+      if (error) throw error;
 
-      setPosts(prev => prev.map(p =>
+      const updateList = (prev: SocialPostWithDetails[]) => prev.map(p =>
         p.id === post.id ? { ...p, shares_count: (p.shares_count || 0) + 1 } : p
-      ));
+      );
+      setPosts(updateList);
+      setTrendingPosts(updateList);
+      setUserPosts(updateList);
 
       toast.success('Share recorded');
       return true;
