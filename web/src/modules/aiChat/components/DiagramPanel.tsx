@@ -27,19 +27,23 @@ import { ChartJsRenderer } from './ChartJsRenderer';
 import { CodeRenderer } from './CodeRenderer';
 import { ImageRenderer } from './ImageRenderer';
 import { PlainTextRenderer } from './PlainTexRenderer';
+import { FileRenderer } from './FileRenderer';
 
 import DocumentMarkdownRenderer from './DocumentMarkdownRenderer';
 
 
 interface DiagramPanelProps {
   diagramContent?: string;
-  diagramType: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'unknown' | 'document-text' | 'threejs' | 'html' | 'slides';
+  diagramType: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'unknown' | 'document-text' | 'threejs' | 'html' | 'slides' | 'file';
   onClose: () => void;
   onMermaidError: (code: string | null, errorType: 'syntax' | 'rendering' | 'timeout' | 'network') => void;
   onSuggestAiCorrection: (prompt: string) => void;
   isOpen: boolean;
   language?: string;
   imageUrl?: string;
+  fileUrl?: string;
+  fileName?: string;
+  fileMimeType?: string;
   initialWidthPercentage?: number;
   liveContent?: string;
   isPhone: () => boolean;
@@ -144,6 +148,9 @@ export const DiagramPanel = memo(({
   isOpen,
   language,
   imageUrl,
+  fileUrl,
+  fileName,
+  fileMimeType,
   initialWidthPercentage = 65,
   liveContent,
   isPhone,
@@ -388,6 +395,18 @@ export const DiagramPanel = memo(({
         blob = new Blob([renderContent], { type: 'text/plain;charset=utf-8' });
         filename += `.${language || 'txt'}`;
         break;
+      case 'file':
+        if (fileUrl) {
+          const a = document.createElement('a');
+          a.href = fileUrl;
+          a.download = fileName || `file-${Date.now()}`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          toast.success('Download started!');
+          return;
+        }
+        break;
       case 'image':
         if (imageUrl) {
           fetch(imageUrl)
@@ -425,7 +444,7 @@ export const DiagramPanel = memo(({
       window.URL.revokeObjectURL(url);
       toast.success('Content downloaded!');
     }
-  }, [effectiveDiagramType, renderContent, imageUrl, language]);
+  }, [effectiveDiagramType, renderContent, imageUrl, language, fileUrl, fileName]);
 
   const downloadSvg = useCallback(() => {
     let svg: SVGSVGElement | null = null;
@@ -818,6 +837,14 @@ ${isInteractiveContent ? 'cursor-grab' : ''}
             )}
             {effectiveDiagramType === 'image' && (
               <ImageRenderer imageUrl={imageUrl} />
+            )}
+            {effectiveDiagramType === 'file' && (
+              <FileRenderer
+                url={fileUrl}
+                name={fileName}
+                mimeType={fileMimeType}
+                content={renderContent}
+              />
             )}
             {(effectiveDiagramType === 'document-text' || effectiveDiagramType === 'unknown') && (
               // If content appears to be Markdown, render as Markdown, otherwise fallback to plain text

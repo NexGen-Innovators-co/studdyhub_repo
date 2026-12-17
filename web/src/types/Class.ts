@@ -148,6 +148,9 @@ export interface FileData {
   content: string | null;
   processing_status: string;
   processing_error: string | null;
+  /** Set when the file was pre-uploaded/extracted as a document before send. */
+  documentId?: string | null;
+  id?: string;
 }
 // New interfaces for gamification
 export interface QuizAttempt {

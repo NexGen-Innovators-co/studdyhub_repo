@@ -36,6 +36,8 @@ interface StreamingParams {
   message: string;
   messageParts: any[];
   files?: any[];
+  preuploadedDocumentIds?: string[];
+  filesMetadata?: any[];
   attachedDocumentIds?: string[];
   attachedNoteIds?: string[];
   imageUrl?: string;

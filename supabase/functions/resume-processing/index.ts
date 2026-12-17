@@ -17,7 +17,15 @@ declare const Deno: any;
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { logSystemError } from '../_shared/errorLogger.ts';
-import { extractPdfTextWithPdfjsChunked, extractTextFromZip } from '../document-processor/processors/documents.ts';
+import {
+  extractPdfTextWithPdfjsChunked,
+  extractTextFromZip,
+  extractDocxTextEnhanced,
+  extractXlsxText,
+  extractPptxText,
+  processRtfEnhanced,
+} from '../document-processor/processors/documents.ts';
+import { processImageWithVision, processVideoWithFrameAnalysis } from '../document-processor/processors/media.ts';
 import { assembleChunksFromStorage } from '../document-processor/storage.ts';
 import { callEnhancedGeminiAPI } from '../document-processor/geminiApi.ts';
 import { EXTRACTION_PROMPTS } from '../document-processor/prompts.ts';
@@ -27,6 +35,9 @@ const STALE_THRESHOLD_MS = 5 * 60 * 1000;
 const MAX_RESUME_ATTEMPTS = 5;
 const MAX_BATCH = 15;
 const DB_CONTENT_CAP = 1 * 1024 * 1024; // 1MB
+// A single media resume round may spend most of the 150s worker budget on one
+// Gemini vision call; leave room for download + DB writes.
+const MEDIA_RESUME_BUDGET_MS = 115_000;
 
 const getCorsHeaders = (origin = '*') => ({
   'Access-Control-Allow-Origin': origin,
@@ -87,7 +98,7 @@ async function loadStaleDocuments(userId: string, limit: number) {
     .from('documents')
     .select('*')
     .eq('user_id', userId)
-    .in('processing_status', ['processing', 'partial', 'failed'])
+    .in('processing_status', ['pending', 'processing', 'partial', 'failed'])
     .lt('updated_at', staleTime)
     .order('updated_at', { ascending: true })
     .limit(limit);
@@ -266,6 +277,7 @@ async function resumeOneDocument(userId: string, documentId: string, docRecord?:
     continuation_attempt: (doc.continuation_attempt ?? 0) + 1,
   processing_metadata: {
     ...withoutLock(meta),
+    ...(isComplete ? { needsResumeProcessing: false } : { needsResumeProcessing: true }),
     resume_cursor: resumeCursor,
     processing_attempts: (meta?.processing_attempts ?? 0) + 1,
     lastResumedAt: new Date().toISOString(),
@@ -285,16 +297,46 @@ async function resumeOneDocument(userId: string, documentId: string, docRecord?:
 
 async function extractContentFromBuffer(doc: any, buffer: Uint8Array) {
   try {
-    const cursor: any = parseJsonMeta(doc.processing_metadata)?.resume_cursor ?? {};
+    const meta: any = parseJsonMeta(doc.processing_metadata);
+    const cursor: any = meta?.resume_cursor ?? {};
     let newContent = '';
     let isComplete = false;
     let updatedCursor = null;
 
-    if (doc.file_type === 'application/pdf' || cursor.type === 'pdf_pages') {
+    if (isImageDoc(doc) || isVideoDoc(doc)) {
+      const mediaKind = isImageDoc(doc) ? 'image' : 'video';
+      // Gemini inline requests cap around 20MB JSON; base64 inflates bytes by ~33%.
+      const MAX_INLINE_MEDIA_BYTES = 14 * 1024 * 1024;
+      if (buffer.byteLength > MAX_INLINE_MEDIA_BYTES) {
+        const sizeMB = (buffer.byteLength / 1024 / 1024).toFixed(1);
+        throw new Error(
+          `${mediaKind} is ${sizeMB}MB — above the ${Math.round(MAX_INLINE_MEDIA_BYTES / 1024 / 1024)}MB inline Gemini resume limit`,
+        );
+      }
+      const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+      if (!geminiApiKey) throw new Error('GEMINI_API_KEY is not configured');
+
+      const mediaFile: any = {
+        name: doc.file_name ?? doc.title ?? `uploaded-${mediaKind}`,
+        mimeType: doc.file_type,
+        data: bytesToBase64(buffer),
+        customInstruction: meta?.customInstruction ?? null,
+      };
+      if (mediaKind === 'image') {
+        await processImageWithVision(mediaFile, geminiApiKey, MEDIA_RESUME_BUDGET_MS);
+      } else {
+        await processVideoWithFrameAnalysis(mediaFile, geminiApiKey, MEDIA_RESUME_BUDGET_MS);
+      }
+      if (!mediaFile.content) throw new Error(`No content returned for ${mediaKind}`);
+
+      newContent = mediaFile.content;
+      isComplete = true;
+      updatedCursor = null;
+    } else if (doc.file_type === 'application/pdf' || cursor.type === 'pdf_pages') {
       const startPage = cursor.lastPage ? cursor.lastPage + 1 : 1;
       const result = await extractPdfTextWithPdfjsChunked(buffer, {
         startPage,
-        customInstruction: parseJsonMeta(doc.processing_metadata)?.customInstruction ?? null,
+        customInstruction: meta?.customInstruction ?? null,
       });
 
       newContent = result.fullText ?? '';
@@ -309,7 +351,57 @@ async function extractContentFromBuffer(doc: any, buffer: Uint8Array) {
         };
       }
     } else {
-      newContent = await extractTextFromZip(buffer, doc.file_name || 'unknown');
+      const mime = String(doc.file_type ?? '').toLowerCase();
+      const name = String(doc.file_name ?? doc.title ?? 'unknown');
+      const customInstruction = meta?.customInstruction ?? null;
+      let localContent = '';
+
+      if (isArchiveDoc(doc, mime)) {
+        const sizeMB = Math.round((Number(doc.file_size ?? buffer.byteLength) / 1024 / 1024) * 100) / 100;
+        localContent = `[Archive File: ${name}]\nType: ARCHIVE\nSize: ${sizeMB} MB\nMIME Type: ${doc.file_type}\n\nThis is an archive file that contains compressed data. Without extraction capabilities, only basic metadata can be provided.`;
+      } else if (
+        mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        mime === 'application/msword'
+      ) {
+        try {
+          localContent = await extractDocxTextEnhanced(buffer);
+        } catch {
+          localContent = await extractTextFromZip(buffer, name);
+        }
+      } else if (
+        mime === 'application/vnd.ms-excel' ||
+        mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      ) {
+        localContent = extractXlsxText(buffer);
+      } else if (
+        mime === 'application/vnd.ms-powerpoint' ||
+        mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      ) {
+        try {
+          localContent = await extractPptxText(buffer);
+        } catch {
+          localContent = await extractTextFromZip(buffer, name);
+        }
+      } else if (mime === 'application/rtf') {
+        localContent = processRtfEnhanced(new TextDecoder().decode(buffer));
+      } else if (isPlainTextDoc(doc, mime, name)) {
+        const cap = 2 * 1024 * 1024;
+        const decoded = new TextDecoder('utf-8').decode(buffer);
+        localContent = decoded.length > cap ? decoded.slice(0, cap) + '\n\n[CONTENT TRUNCATED]' : decoded;
+      } else {
+        // ODT/ODS/ODP and other ZIP-based containers
+        localContent = await extractTextFromZip(buffer, name);
+      }
+
+      if (!localContent || !localContent.trim()) {
+        throw new Error(`No extractable text found in ${name}`);
+      }
+
+      if (customInstruction) {
+        localContent = await applyCustomInstruction(localContent, customInstruction);
+      }
+
+      newContent = localContent;
       isComplete = true;
       updatedCursor = null;
     }
@@ -317,6 +409,73 @@ async function extractContentFromBuffer(doc: any, buffer: Uint8Array) {
     return { success: true, newContent, updatedCursor, isComplete };
   } catch (error: any) {
     return { success: false, error: error?.message ?? String(error) };
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...(chunk as unknown as number[]));
+  }
+  return btoa(binary);
+}
+
+function isImageDoc(doc: any): boolean {
+  return doc.type === 'image' || String(doc.file_type ?? '').startsWith('image/');
+}
+
+function isVideoDoc(doc: any): boolean {
+  return doc.type === 'video' || String(doc.file_type ?? '').startsWith('video/');
+}
+
+function isArchiveDoc(doc: any, mime: string): boolean {
+  const type = String(doc.type ?? '').toLowerCase();
+  return type === 'archive' || [
+    'application/zip',
+    'application/x-rar-compressed',
+    'application/x-7z-compressed',
+    'application/x-tar',
+    'application/gzip',
+  ].includes(mime);
+}
+
+function isPlainTextDoc(doc: any, mime: string, name: string): boolean {
+  const type = String(doc.type ?? '').toLowerCase();
+  if (['text', 'code', 'csv', 'markdown', 'html', 'xml', 'json'].includes(type)) return true;
+  if (
+    mime.startsWith('text/') ||
+    mime.includes('javascript') ||
+    mime.includes('typescript') ||
+    mime.includes('json') ||
+    mime.includes('xml')
+  ) return true;
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  return [
+    'txt', 'md', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'css', 'js', 'ts', 'tsx', 'jsx',
+    'py', 'java', 'c', 'cpp', 'cs', 'php', 'rb', 'go', 'rs', 'sql', 'yml', 'yaml', 'ini',
+    'log', 'tex', 'sh', 'bat', 'ps1',
+  ].includes(ext);
+}
+
+async function applyCustomInstruction(content: string, instruction: string): Promise<string> {
+  try {
+    const apiKey = Deno.env.get('GEMINI_API_KEY');
+    if (!apiKey) return content;
+    const response = await callEnhancedGeminiAPI(
+      [{
+        role: 'user',
+        parts: [{
+          text: `Apply the following custom instruction to the extracted document content. Return only the resulting content.\n\nCUSTOM INSTRUCTION:\n${instruction}\n\nEXTRACTED DOCUMENT CONTENT:\n${String(content).slice(0, 900000)}`,
+        }],
+      }],
+      apiKey,
+    );
+    if (response.success && response.content) return response.content;
+    return content;
+  } catch {
+    return content;
   }
 }
 

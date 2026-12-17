@@ -22,6 +22,7 @@ import { ConfirmationModal } from '../../ui/components/ConfirmationModal';
 import { ClassRecording, Message } from '../../../types/Class';
 import BookPagesAnimation from '../../ui/components/bookloader';
 import { useDragAndDrop } from '../hooks/useDragAndDrop';
+import { useChatAttachmentPreflight } from '../hooks/useChatAttachmentPreflight';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
 import { useTextToSpeech } from '../hooks/useTextToSpeech';
 import { getFileType, validateFile, stripCodeBlocks, overrideTsMimeType } from '../utils/helpers';
@@ -51,6 +52,12 @@ export interface AttachedFile {
   preview?: string;
   type: 'image' | 'document' | 'other';
   id: string;
+  /** Preflight status (mirrors the attachment job when one exists). */
+  status?: 'uploading' | 'registering' | 'extracting' | 'ready' | 'failed';
+  percent?: number;
+  detail?: string | null;
+  docId?: string | null;
+  error?: string | null;
 }
 
 interface WorkspaceSource {
@@ -252,9 +259,25 @@ const AIChat: React.FC<AIChatProps> = ({
     imageMimeType: string | null;
   } | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
+  const {
+    jobsById: preflightJobsById,
+    attachFiles: preflightAttachFiles,
+    removeJob: preflightRemoveJob,
+    retryJob: preflightRetryJob,
+    clearJobs: preflightClearJobs,
+  } = useChatAttachmentPreflight(userProfile?.id);
+  const attachedFilesRef = useRef<AttachedFile[]>([]);
+  attachedFilesRef.current = attachedFiles;
+  const hasPendingAttachments = useMemo(
+    () => attachedFiles.some(af => {
+      const job = preflightJobsById.get(af.id);
+      return !!job && job.stage !== 'ready';
+    }),
+    [attachedFiles, preflightJobsById],
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
-  const [activeDiagram, setActiveDiagram] = useState<{ content?: string; type: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'threejs' | 'unknown' | 'document-text' | 'html' | 'slides'; language?: string; imageUrl?: string } | null>(null);
+  const [activeDiagram, setActiveDiagram] = useState<{ content?: string; type: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'threejs' | 'unknown' | 'document-text' | 'html' | 'slides' | 'file'; language?: string; imageUrl?: string; fileUrl?: string; fileName?: string; fileMimeType?: string } | null>(null);
   const isDiagramPanelOpen = !!activeDiagram;
   const [isSourcesPanelOpen, setIsSourcesPanelOpen] = useState(true);
   const [isStudioPanelOpen, setIsStudioPanelOpen] = useState(true);
@@ -452,6 +475,12 @@ const AIChat: React.FC<AIChatProps> = ({
         id: fileId
       };
 
+      // Start server registration + extraction immediately on attach so the
+      // file is ready before the user presses Send.
+      if (userProfile?.id) {
+        preflightAttachFiles(userProfile.id, [{ id: fileId, file: safeFile }]);
+      }
+
       if (fileType === 'image') {
         const reader = new FileReader();
         reader.onloadend = () => {
@@ -470,7 +499,7 @@ const AIChat: React.FC<AIChatProps> = ({
     if (validFiles.length > 0) {
       setAttachedFiles(prev => [...prev, ...validFiles]);
     }
-  }, []);
+  }, [userProfile?.id, preflightAttachFiles]);
 
   const isDragging = useDragAndDrop(dropZoneRef, processFiles);
 
@@ -555,6 +584,21 @@ const AIChat: React.FC<AIChatProps> = ({
       return;
     }
 
+    // Block send until every pre-uploaded attachment is ready.
+    const blockingAttachment = attachedFiles.find(af => {
+      const job = preflightJobsById.get(af.id);
+      return !!job && job.stage !== 'ready';
+    });
+    if (blockingAttachment) {
+      const job = preflightJobsById.get(blockingAttachment.id);
+      toast.error(
+        job?.stage === 'failed'
+          ? `"${blockingAttachment.file.name}" failed to process. Remove or retry it before sending.`
+          : `"${blockingAttachment.file.name}" is still processing. Please wait until it is ready.`
+      );
+      return;
+    }
+
     if (isCurrentlySendingRef.current) {
       return;
     }
@@ -609,6 +653,25 @@ const AIChat: React.FC<AIChatProps> = ({
           // Always override .ts file MIME type if needed before sending
           const safeFile = overrideTsMimeType(attachedFile.file);
           const fileType = getFileType(safeFile);
+          const safeMimeType = safeFile.type || (safeFile.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
+
+          // Pre-uploaded attachment: already extracted by the server — send the
+          // document ID only (no base64 payload on send).
+          const preflightJob = preflightJobsById.get(attachedFile.id);
+          if (preflightJob && preflightJob.docId && preflightJob.stage === 'ready') {
+            return {
+              name: safeFile.name,
+              mimeType: safeMimeType,
+              data: null,
+              type: fileType,
+              size: safeFile.size,
+              content: null,
+              processing_status: 'completed',
+              processing_error: null,
+              documentId: preflightJob.docId,
+            };
+          }
+
           let data: string | null = null;
           let content: string | null = null;
 
@@ -696,6 +759,8 @@ const AIChat: React.FC<AIChatProps> = ({
       if (cameraInputRef.current) cameraInputRef.current.value = '';
 
       setIsLastAiMessageDisplayed(false);
+      // Clear preflight jobs for the sent attachments and their stored drafts.
+      preflightClearJobs(attachedFiles.map(f => f.id));
       setAttachedFiles([]);
       setExpandedMessages([]);
 
@@ -746,6 +811,8 @@ const AIChat: React.FC<AIChatProps> = ({
     detectImageGenerationRequest,
     setInputValue,
     logUserActivity,
+    preflightJobsById,
+    preflightClearJobs,
   ]);
   const handleMarkMessageDisplayed = useCallback(async (messageId: string) => {
     if (!userProfile?.id || !activeChatSessionId) {
@@ -813,11 +880,19 @@ const AIChat: React.FC<AIChatProps> = ({
     }
   }, [autoTypeInPanel]);
 
-  const memoizedHandleViewContent = useCallback((type, content, language, imageUrl) => {
+  const memoizedHandleViewContent = useCallback((type, content, language, imageUrl, fileMeta?: { url?: string; name?: string; mimeType?: string }) => {
     // console.log('[AiChat] ViewContent (manual click):', { type, language, contentSnippet: content?.slice(0, 150) });
     setActiveDiagram(null);
     requestAnimationFrame(() => {
-      setActiveDiagram({ type, content, language, imageUrl });
+      setActiveDiagram({
+        type,
+        content,
+        language,
+        imageUrl,
+        fileUrl: fileMeta?.url,
+        fileName: fileMeta?.name,
+        fileMimeType: fileMeta?.mimeType,
+      });
     });
   }, []);
 
@@ -859,6 +934,13 @@ const AIChat: React.FC<AIChatProps> = ({
     if (isSessionChange && activeChatSessionId) {
       // Batch state updates
       setInputValue('');
+      if (attachedFilesRef.current.length > 0) {
+        if (!isCurrentlySendingRef.current) {
+          attachedFilesRef.current.forEach(f => preflightRemoveJob(f.id));
+        } else {
+          preflightClearJobs(attachedFilesRef.current.map(f => f.id));
+        }
+      }
       setAttachedFiles([]);
       setExpandedMessages([]);
       setIsCurrentlySending(false);
@@ -876,7 +958,7 @@ const AIChat: React.FC<AIChatProps> = ({
 
       prevSessionIdRef.current = activeChatSessionId;
     }
-  }, [activeChatSessionId, loadSessionDocuments]);
+  }, [activeChatSessionId, loadSessionDocuments, preflightRemoveJob, preflightClearJobs]);
 
   const handleMessageDeleteClick = useCallback((messageId: string) => {
     setMessageToDelete(messageId);
@@ -915,8 +997,9 @@ const AIChat: React.FC<AIChatProps> = ({
   }, [processFiles]);
 
   const handleRemoveFile = useCallback((fileId: string) => {
+    preflightRemoveJob(fileId);
     setAttachedFiles(prev => prev.filter(f => f.id !== fileId));
-  }, []);
+  }, [preflightRemoveJob]);
 
   const handleImageGenerated = useCallback((imageUrl: string, prompt: string) => {
     // Create a file object from the generated image URL
@@ -944,8 +1027,9 @@ const AIChat: React.FC<AIChatProps> = ({
   }, []);
 
   const handleRemoveAllFiles = useCallback(() => {
+    attachedFilesRef.current.forEach(f => preflightRemoveJob(f.id));
     setAttachedFiles([]);
-  }, []);
+  }, [preflightRemoveJob]);
 
   const handleEditClick = useCallback((message: Message) => {
     // LOG: AiChat received message
@@ -1521,7 +1605,13 @@ const AIChat: React.FC<AIChatProps> = ({
                 {attachedFiles.length > 0 || selectedDocumentIds.length > 0 ? (
                   <div className="mb-2">
                     <ContextBadges
-                      attachedFiles={attachedFiles}
+                      attachedFiles={attachedFiles.map(af => {
+                        const job = preflightJobsById.get(af.id);
+                        return job
+                          ? { ...af, status: job.stage, percent: job.percent, detail: job.detail, docId: job.docId, error: job.error }
+                          : af;
+                      })}
+                      onRetryFile={preflightRetryJob}
                       selectedImageDocuments={selectedImageDocuments}
                       selectedDocumentTitles={selectedDocumentTitles}
                       selectedNoteTitles={selectedNoteTitles}
@@ -1708,13 +1798,14 @@ const AIChat: React.FC<AIChatProps> = ({
                           isUpdatingDocuments ||
                           isCurrentlySending ||
                           isAiTyping ||
+                          hasPendingAttachments ||
                           !isLastAiMessageDisplayed ||
                           messages.some(msg => msg.id.startsWith('optimistic-'))) && !isRecognizing
                       }
                       className={`${isRecognizing ? 'bg-red-500 hover:bg-red-600' : 'bg-blue-600 hover:bg-blue-700'
                         } text-white shadow-md h-10 w-10 flex-shrink-0 rounded-lg p-0 transition-all duration-300`}
                     >
-                      {isSubmittingUserMessage || isCurrentlySending || isAiTyping ? (
+                      {isSubmittingUserMessage || isCurrentlySending || isAiTyping || hasPendingAttachments ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
                       ) : (hasInput || attachedFiles.length > 0 || editingMessage) ? (
                         <Send className="h-4 w-4" />
@@ -1967,6 +2058,9 @@ const AIChat: React.FC<AIChatProps> = ({
             isOpen={isDiagramPanelOpen}
             language={activeDiagram?.language}
             imageUrl={activeDiagram?.imageUrl}
+            fileUrl={activeDiagram?.fileUrl}
+            fileName={activeDiagram?.fileName}
+            fileMimeType={activeDiagram?.fileMimeType}
             initialWidthPercentage={panelWidth}
             liveContent={activeDiagram?.content}
             isPhone={isPhone}
@@ -1992,6 +2086,9 @@ const AIChat: React.FC<AIChatProps> = ({
               isOpen={isDiagramPanelOpen}
               language={activeDiagram?.language}
               imageUrl={activeDiagram?.imageUrl}
+              fileUrl={activeDiagram?.fileUrl}
+              fileName={activeDiagram?.fileName}
+              fileMimeType={activeDiagram?.fileMimeType}
               initialWidthPercentage={100}
               liveContent={activeDiagram?.content}
               isPhone={isPhone}

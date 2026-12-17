@@ -28,6 +28,8 @@ interface OpenRouterOptions {
   temperature?: number;
   /** Optional source label for logging */
   source?: string;
+  /** Optional wall-clock budget for the whole fallback chain (Groq + OpenRouter). */
+  timeoutMs?: number;
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -127,6 +129,32 @@ export async function callOpenRouterFallback(
     return { success: false, error: 'No text content to send to fallback providers' };
   }
 
+  // Optional total wall-clock budget so a hung fallback provider cannot pin the
+  // caller past its edge-function limit. When omitted, behaviour is unchanged.
+  const deadline = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+    ? Date.now() + options.timeoutMs
+    : null;
+  const remainingBudget = (): number | null =>
+    deadline == null ? null : deadline - Date.now();
+  const budgetExhausted = (): boolean => {
+    const rem = remainingBudget();
+    return rem !== null && rem <= 0;
+  };
+  const fetchWithBudget = async (url: string, init: RequestInit): Promise<Response> => {
+    const rem = remainingBudget();
+    if (deadline != null && (rem == null || rem <= 0)) {
+      throw new Error('fallback budget exhausted');
+    }
+    if (deadline == null) return fetch(url, init);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, rem as number));
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   // 1. Try Groq API first if GROQ_API_KEY is available (Ultra-fast, high rate limit)
   const rawGroq = Deno.env.get('GROQ_API_KEY') || '';
   const rawXai = Deno.env.get('XAI_API_KEY') || Deno.env.get('GROK_API_KEY') || Deno.env.get('GROK_API_TOKEN') || '';
@@ -136,13 +164,17 @@ export async function callOpenRouterFallback(
     const groqModels = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.6-27b', 'groq/compound'];
     const allGroqExhausted = groqModels.every(isGroqModelExhausted);
     for (const model of groqModels) {
+      if (budgetExhausted()) {
+        console.warn(`${tag} Fallback budget exhausted before Groq model: ${model}`);
+        break;
+      }
       if (!allGroqExhausted && isGroqModelExhausted(model)) {
         console.log(`${tag} Skipping rate-limited Groq model: ${model}`);
         continue;
       }
       try {
         console.log(`${tag} Trying Groq fallback model: ${model}...`);
-        const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        const resp = await fetchWithBudget('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${groqApiKey}`,
@@ -182,8 +214,13 @@ export async function callOpenRouterFallback(
 
   console.log(`${tag} All Groq models unavailable/exhausted. Falling back to OpenRouter (${messages.length} messages)...`);
 
+  const orRem = remainingBudget();
+  if (orRem !== null && orRem <= 0) {
+    return { success: false, error: 'Fallback budget exhausted before OpenRouter' };
+  }
+
   try {
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    const response = await fetchWithBudget('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${openRouterApiKey}`,

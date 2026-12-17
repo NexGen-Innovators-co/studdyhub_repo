@@ -3,7 +3,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { logSystemError } from '../_shared/errorLogger.ts';
 
 import { processBase64File, enhancedBatchProcessing } from './processors/pipeline.ts';
-import { saveFileToDatabase } from './storage.ts';
+import { saveFileToDatabase, supabase } from './storage.ts';
+import { ENHANCED_PROCESSING_CONFIG } from './config.ts';
 
 // ============================================================================
 // CORS
@@ -47,11 +48,61 @@ serve(async (req) => {
     userId                 = requestData.userId;
     const incomingFilesData: any[] = requestData.files;
     const skipDbSave       = requestData.skipDbSave === true;
+    const queueMode        = requestData.mode === 'queue';
+    const action           = typeof requestData.action === 'string' ? requestData.action : null;
 
     if (!userId) {
       return new Response(
         JSON.stringify({ error: 'Missing required parameter: userId' }),
         { status: 400, headers: { 'Content-Type': 'application/json', ...getCorsHeaders(origin) } },
+      );
+    }
+
+    // ── Discard action: remove unsent draft documents + their stored files ──
+    if (action === 'discard') {
+      const ids: string[] = Array.isArray(requestData.documentIds)
+        ? requestData.documentIds.filter((x: any) => typeof x === 'string')
+        : [];
+      const discarded: string[] = [];
+      if (ids.length > 0) {
+        const { data: rows } = await supabase
+          .from('documents')
+          .select('id, file_url, processing_metadata')
+          .eq('user_id', userId)
+          .in('id', ids);
+        for (const row of (rows ?? [])) {
+          try {
+            const rawMeta = row.processing_metadata;
+            const meta = typeof rawMeta === 'string'
+              ? (() => { try { return JSON.parse(rawMeta); } catch { return null; } })()
+              : rawMeta;
+            const chunkPaths: string[] = Array.isArray(meta?.chunk_paths)
+              ? meta.chunk_paths.map(String)
+              : [];
+            const byBucket: Record<string, string[]> = {};
+            if (row.file_url) {
+              const match = String(row.file_url).match(/\/storage\/v1\/object\/(?:public|sign)\/([^/]+)\/(.+)$/);
+              if (match) {
+                const path = decodeURIComponent(match[2].split('?')[0]);
+                (byBucket[match[1]] ||= []).push(path);
+              }
+            }
+            if (chunkPaths.length > 0) (byBucket['documents'] ||= []).push(...chunkPaths);
+            for (const [bucket, paths] of Object.entries(byBucket)) {
+              try { await supabase.storage.from(bucket).remove(paths); } catch { /* best effort */ }
+            }
+          } catch { /* best effort */ }
+          const { error: deleteError } = await supabase
+            .from('documents')
+            .delete()
+            .eq('id', row.id)
+            .eq('user_id', userId);
+          if (!deleteError) discarded.push(row.id);
+        }
+      }
+      return new Response(
+        JSON.stringify({ message: 'Draft documents discarded.', action: 'discard', discarded }),
+        { headers: { 'Content-Type': 'application/json', ...getCorsHeaders(origin) } },
       );
     }
 
@@ -73,9 +124,34 @@ serve(async (req) => {
     // Used by GeminiApiService.analyzeFile() which only needs text extraction.
     if (!skipDbSave) {
       for (const file of files) {
-        // mark as processing so that the DB shows work in progress
-        file.processing_status = file.processing_status || 'processing';
-        file.processing_error = file.processing_error ?? null;
+        if (queueMode) {
+          // Register only: text files may already be complete from intake;
+          // everything else is marked partial so /resume-processing extracts it.
+          const prevMeta = file.processing_metadata ?? {};
+          const customInstruction = file.customInstruction ?? prevMeta.customInstruction ?? null;
+          const alreadyComplete = file.processing_status === 'completed';
+          if (!alreadyComplete) {
+            file.processing_status = 'partial';
+            file.processing_error = null;
+          }
+          file.processing_metadata = {
+            ...prevMeta,
+            draft: true,
+            needsResumeProcessing: !alreadyComplete,
+            customInstruction,
+            resume_cursor: prevMeta.resume_cursor ?? (file.mimeType === 'application/pdf'
+              ? { type: 'pdf_pages', lastPage: 0, totalPages: null, windowsProcessed: 0 }
+              : null),
+          };
+        } else {
+          // Mark as processing so the DB shows work in progress and a killed
+          // worker leaves rows the watchdog can rescue (not stuck as `pending`).
+          // Keep `partial` / `completed` produced at intake as-is.
+          if (!file.processing_status || file.processing_status === 'pending') {
+            file.processing_status = 'processing';
+          }
+          file.processing_error = file.processing_error ?? null;
+        }
         const id = await saveFileToDatabase(file, userId);
         if (id) {
           uploadedDocumentIds.push(id);
@@ -84,18 +160,85 @@ serve(async (req) => {
       }
     }
 
+    // ── Queue mode: return registered document IDs immediately ──────────────
+    if (queueMode) {
+      const savedDocuments: any[] = [];
+      for (const file of files) {
+        let documentId: string | null = file.id ?? null;
+        if (!documentId) documentId = await saveFileToDatabase(file, userId);
+        if (documentId) {
+          if (!uploadedDocumentIds.includes(documentId)) uploadedDocumentIds.push(documentId);
+          savedDocuments.push(buildSavedDoc(file, userId));
+        } else {
+          savedDocuments.push({
+            ...buildSavedDoc(file, userId),
+            id: file.id ?? null,
+            file_url: file.file_url ?? null,
+            processing_status: 'failed',
+            processing_error: file.processing_error ?? 'Failed to save to database',
+          });
+        }
+      }
+      const queuePartial = savedDocuments
+        .filter((d) => d.processing_status === 'partial' && d.id)
+        .map((d) => ({
+          documentId: d.id,
+          fileName:   d.file_name,
+          message:    'Queued for background extraction. POST {"userId","documentId"} to /resume-processing to continue.',
+        }));
+      return new Response(
+        JSON.stringify({
+          message:             'Files queued for background extraction.',
+          mode:                'queue',
+          processingTime:      Date.now() - startTime,
+          filesProcessedCount: files.length,
+          uploadedDocumentIds,
+          partialDocuments:    queuePartial,
+          processingResults:   files.map(fileToResult),
+          documents:           savedDocuments,
+        }),
+        { headers: { 'Content-Type': 'application/json', ...getCorsHeaders(origin) } },
+      );
+    }
+
     // ── AI processing ──────────────────────────────────────────────────────
     const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
     if (!geminiApiKey) throw new Error('GEMINI_API_KEY environment variable is not configured.');
 
-    await enhancedBatchProcessing(files, geminiApiKey, userId);
+    // Progressive persistence: save each file as soon as it settles so a
+    // timeout or worker kill never loses already-finished results.
+    const persistedFinalIds = new Set<string>();
+    const persistSettledFile = async (file: any) => {
+      if (skipDbSave) return;
+      const existingId = file.id as string | undefined;
+      if (existingId && persistedFinalIds.has(existingId)) return;
+      const documentId = await saveFileToDatabase(file, userId);
+      if (documentId) {
+        persistedFinalIds.add(documentId);
+        if (!uploadedDocumentIds.includes(documentId)) uploadedDocumentIds.push(documentId);
+      }
+    };
+
+    // Budget is measured from handler start so intake/early-save time counts
+    // against the worker's 150s wall-clock limit too.
+    const elapsedMs = Date.now() - startTime;
+    const batchBudgetMs = ENHANCED_PROCESSING_CONFIG.PROCESSOR_WALL_CLOCK_BUDGET_MS - elapsedMs;
+
+    await enhancedBatchProcessing(files, geminiApiKey, userId, {
+      budgetMs: batchBudgetMs,
+      onFileSettled: persistSettledFile,
+    });
 
     // ── Persist final results to database ────────────────────────────────────
     const savedDocuments: any[] = [];
 
     if (!skipDbSave) {
       for (const file of files) {
-        const documentId = await saveFileToDatabase(file, userId); // will update existing record if id present
+        let documentId: string | null = file.id ?? null;
+        if (!documentId || !persistedFinalIds.has(documentId)) {
+          documentId = await saveFileToDatabase(file, userId); // will update existing record if id present
+          if (documentId) persistedFinalIds.add(documentId);
+        }
 
         if (documentId) {
           // make sure id is tracked even if it was already pushed earlier

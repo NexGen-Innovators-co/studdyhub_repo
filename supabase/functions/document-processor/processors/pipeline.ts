@@ -41,7 +41,11 @@ export function validateFile(
 // SINGLE FILE PROCESSING
 // ============================================================================
 
-export async function enhancedFileProcessing(file: any, geminiApiKey: string): Promise<void> {
+export async function enhancedFileProcessing(
+  file: any,
+  geminiApiKey: string,
+  options: { budgetMs?: number } = {},
+): Promise<void> {
   const fileConfig = ENHANCED_FILE_TYPES[file.mimeType];
   if (!fileConfig) {
     file.processing_status = 'failed';
@@ -63,9 +67,9 @@ export async function enhancedFileProcessing(file: any, geminiApiKey: string): P
       case 'enhanced_structured':   await processStructuredFileWithChunking(file, geminiApiKey);      break;
       case 'extract_and_chunk':     await processDocumentWithExtractionAndChunking(file, geminiApiKey); break;
       case 'enhanced_local_extract': await processWithMultipleLibraries(file, geminiApiKey);           break;
-      case 'vision_analysis':       await processImageWithVision(file, geminiApiKey);                 break;
-      case 'transcription':         await processAudioWithTranscription(file, geminiApiKey);          break;
-      case 'frame_analysis':        await processVideoWithFrameAnalysis(file, geminiApiKey);          break;
+      case 'vision_analysis':       await processImageWithVision(file, geminiApiKey, options.budgetMs);                 break;
+      case 'transcription':         await processAudioWithTranscription(file, geminiApiKey, options.budgetMs);          break;
+      case 'frame_analysis':        await processVideoWithFrameAnalysis(file, geminiApiKey, options.budgetMs);          break;
       case 'metadata_only':         processArchiveWithMetadata(file);                                 break;
       default:
         throw new Error(`Unknown processing strategy: ${fileConfig.strategy}`);
@@ -83,6 +87,7 @@ export async function enhancedFileProcessing(file: any, geminiApiKey: string): P
           parts: [{ text: `Apply the following custom instruction to the extracted document content. Return only the resulting content.\n\nCUSTOM INSTRUCTION:\n${instruction}\n\nEXTRACTED DOCUMENT CONTENT:\n${String(file.content).slice(0, 900000)}` }],
         }],
         geminiApiKey,
+        options.budgetMs !== undefined ? { budgetMs: options.budgetMs } : {},
       );
       if (!response.success || !response.content) {
         throw new Error(response.error ?? 'Failed to apply custom document instruction');
@@ -104,10 +109,21 @@ export async function enhancedFileProcessing(file: any, geminiApiKey: string): P
       contentLength: file.content?.length ?? 0,
     };
   } catch (error: any) {
-    file.processing_status        = 'failed';
+    // Media analysis failures are usually transient (model timeout / quota),
+    // so keep them resumable (`partial`) instead of terminal `failed`. Local
+    // extraction failures are deterministic (corrupt/unsupported payload).
+    const isMediaStrategy = ['vision_analysis', 'transcription', 'frame_analysis']
+      .includes(fileConfig.strategy);
+    file.processing_status        = isMediaStrategy ? 'partial' : 'failed';
     file.processing_error         = `Processing error: ${error.message}`;
     file.processing_completed_at  = new Date().toISOString();
     file.total_processing_time_ms = Date.now() - startTime;
+    if (isMediaStrategy) {
+      file.processing_metadata = {
+        ...(file.processing_metadata ?? {}),
+        needsResumeProcessing: true,
+      };
+    }
   }
 }
 
@@ -128,13 +144,31 @@ export function getFileTier(file: any): FileTier {
 // BATCH PROCESSING
 // ============================================================================
 
+export interface BatchProcessingOptions {
+  /**
+   * Wall-clock budget for the whole batch. Defaults to
+   * ENHANCED_PROCESSING_CONFIG.PROCESSOR_WALL_CLOCK_BUDGET_MS.
+   */
+  budgetMs?: number;
+  /**
+   * Called as soon as each file settles (completed / partial / failed) so the
+   * caller can persist progress before the worker is killed. Any files not
+   * reached before the budget expires are marked `partial` with
+   * `needsResumeProcessing` and also passed here.
+   */
+  onFileSettled?: (file: any) => Promise<void> | void;
+}
+
 export async function enhancedBatchProcessing(
   files: any[],
   geminiApiKey: string,
   _userId: string,
+  options: BatchProcessingOptions = {},
 ): Promise<void> {
   const filesToProcess = files.filter(
-    (f) => f.processing_status === 'pending' && ENHANCED_FILE_TYPES[f.mimeType],
+    (f) =>
+      (f.processing_status === 'pending' || f.processing_status === 'processing') &&
+      ENHANCED_FILE_TYPES[f.mimeType],
   );
 
   if (filesToProcess.length === 0) return;
@@ -159,30 +193,80 @@ export async function enhancedBatchProcessing(
     'application/rtf',
   ]);
 
+  const budgetMs = options.budgetMs ?? ENHANCED_PROCESSING_CONFIG.PROCESSOR_WALL_CLOCK_BUDGET_MS;
+  const deadline = Date.now() + Math.max(0, budgetMs);
+  const reserveMs = ENHANCED_PROCESSING_CONFIG.BATCH_SAVE_RESERVE_MS;
+  const minAttemptMs = ENHANCED_PROCESSING_CONFIG.GEMINI_MIN_ATTEMPT_TIMEOUT_MS;
+
+  const settle = async (file: any) => {
+    try {
+      await options.onFileSettled?.(file);
+    } catch (err: any) {
+      console.error(`[batch] onFileSettled failed for ${file.name}:`, err?.message ?? err);
+    }
+  };
+
+  // Leave the row resumable instead of stuck in a non-terminal state.
+  const deferForResume = (file: any, reason: string) => {
+    const prevStatus = file.processing_status;
+    file.processing_status = 'partial';
+    file.processing_error = `Deferred for resume-processing: ${reason}.`;
+    file.processing_completed_at = null;
+    file.processing_metadata = {
+      ...(file.processing_metadata ?? {}),
+      needsResumeProcessing: true,
+      deferredAt: new Date().toISOString(),
+      deferReason: reason,
+      ...(prevStatus ? { deferredFromStatus: prevStatus } : {}),
+    };
+  };
+
   // Sequential — one file at a time to avoid memory spikes
   for (const file of filesToProcess) {
-    const tier = getFileTier(file);
-
-    if (LOCAL_EXTRACT_MIMES.has(file.mimeType)) {
-      // ── Structured Office formats: always local extraction ────────────────
-      // Binary window-slicing corrupts ZIP-based formats; local libs handle any size.
-      await enhancedFileProcessing(file, geminiApiKey);
-
-    } else if (tier === 'small') {
-      // ── Normal full processing ────────────────────────────────────────────
-      await enhancedFileProcessing(file, geminiApiKey);
-
-    } else if (tier === 'medium') {
-      // ── Chunked: process first window, mark partial, queue rest ──────────
-      await processLargeFileTiered(file, geminiApiKey, false);
-
-    } else {
-      // ── Very large: first window only, flag for external resume ──────────
-      await processLargeFileTiered(file, geminiApiKey, true);
+    const remaining = deadline - Date.now() - reserveMs;
+    if (remaining < minAttemptMs) {
+      console.warn(`[batch] Wall-clock budget reached before ${file.name} (${Math.max(0, Math.round(remaining))}ms usable left) — deferring to /resume-processing`);
+      deferForResume(file, `batch wall-clock budget reached (${Math.max(0, Math.round(remaining))}ms usable left)`);
+      file.data = null;
+      await settle(file);
+      continue;
     }
 
-    // Free base64 immediately after processing regardless of tier
-    file.data = null;
+    const fileBudgetMs = Math.min(ENHANCED_PROCESSING_CONFIG.GEMINI_CALL_BUDGET_MS, remaining);
+
+    try {
+      const tier = getFileTier(file);
+
+      if (LOCAL_EXTRACT_MIMES.has(file.mimeType)) {
+        // ── Structured Office formats: always local extraction ────────────────
+        // Binary window-slicing corrupts ZIP-based formats; local libs handle any size.
+        await enhancedFileProcessing(file, geminiApiKey, { budgetMs: fileBudgetMs });
+      } else if (tier === 'small') {
+        // ── Normal full processing ────────────────────────────────────────────
+        await enhancedFileProcessing(file, geminiApiKey, { budgetMs: fileBudgetMs });
+      } else if (tier === 'medium') {
+        // ── Chunked: process first window, mark partial, queue rest ──────────
+        await processLargeFileTiered(file, geminiApiKey, false);
+      } else {
+        // ── Very large: first window only, flag for external resume ──────────
+        await processLargeFileTiered(file, geminiApiKey, true);
+      }
+
+      // Safety net: a strategy must leave a terminal status. Never persist
+      // "still processing/pending" after the call returned.
+      if (file.processing_status === 'processing' || file.processing_status === 'pending') {
+        file.processing_status = 'completed';
+      }
+    } catch (err: any) {
+      console.error(`[batch] ${file.name} failed:`, err?.message ?? err);
+      file.processing_status = 'failed';
+      file.processing_error = `Processing error: ${err?.message ?? String(err)}`;
+      file.processing_completed_at = new Date().toISOString();
+    } finally {
+      // Free base64 immediately after processing regardless of tier
+      file.data = null;
+      await settle(file);
+    }
 
     await new Promise((r) => setTimeout(r, ENHANCED_PROCESSING_CONFIG.RATE_LIMIT_DELAY));
   }

@@ -4089,11 +4089,17 @@ serve(async (req) => {
       aiMessageIdToUpdate = null,
       userMessageIdToUpdate = null,
       systemPromptOverride = null,
-      enableStreaming = true
+      enableStreaming = true,
+      preuploadedDocumentIds: rawPreuploadedDocumentIds = [],
+      filesMetadata: rawClientFilesMetadata = null
     } = requestData;
 
     const userId = typeof rawUserId === 'string' ? rawUserId.trim() : null;
     const sessionId = normalizeSessionId(rawSessionId);
+    const preuploadedDocumentIds: string[] = Array.isArray(rawPreuploadedDocumentIds)
+      ? rawPreuploadedDocumentIds.filter((id: any) => typeof id === 'string' && id.length > 0)
+      : [];
+    const clientFilesMetadata: any[] = Array.isArray(rawClientFilesMetadata) ? rawClientFilesMetadata : [];
 
     // Pass user auth token to actions service for edge function calls
     const authHeader = req.headers.get('authorization') || req.headers.get('Authorization') || '';
@@ -4152,6 +4158,47 @@ serve(async (req) => {
       }
     }
 
+    // ── Pre-uploaded chat attachments: validate ownership + readiness ──
+    // The web client registers attachments before sending and waits for
+    // extraction. Reject the send if any attached document is not ready yet.
+    if (preuploadedDocumentIds.length > 0) {
+      const { data: preDocRows, error: preDocErr } = await supabase
+        .from('documents')
+        .select('id, processing_status, content_extracted, processing_metadata')
+        .eq('user_id', userId)
+        .in('id', preuploadedDocumentIds);
+      if (preDocErr) {
+        console.error('[gemini-chat] pre-uploaded document lookup failed:', preDocErr.message);
+      }
+      const preDocMap = new Map((preDocRows || []).map((d: any) => [d.id, d]));
+      const notReady = preuploadedDocumentIds
+        .filter((id) => {
+          const d: any = preDocMap.get(id);
+          return !d || d.processing_status !== 'completed' || !d.content_extracted || !String(d.content_extracted).trim();
+        })
+        .map((id) => ({ id, status: (preDocMap.get(id) as any)?.processing_status ?? 'missing' }));
+      if (notReady.length > 0) {
+        return new Response(
+          JSON.stringify({ error: 'Some attachments are not ready yet.', notReady }),
+          { status: 409, headers: { 'Content-Type': 'application/json', ...corsHeaders } },
+        );
+      }
+      // Clear the draft flag once a document is sent in a chat message.
+      for (const id of preuploadedDocumentIds) {
+        const row: any = preDocMap.get(id);
+        try {
+          const rawMeta = row?.processing_metadata;
+          const meta = typeof rawMeta === 'string' ? JSON.parse(rawMeta) : (rawMeta ?? {});
+          if (meta && meta.draft === true) {
+            await supabase.from('documents')
+              .update({ processing_metadata: { ...meta, draft: false } })
+              .eq('id', id)
+              .eq('user_id', userId);
+          }
+        } catch { /* best effort */ }
+      }
+    }
+
     const hasFiles = rawFiles.length > 0 || jsonFiles.length > 0;
     let userMessageId: string | null = null;
     let userMessageTimestamp: string | null = null;
@@ -4196,6 +4243,13 @@ serve(async (req) => {
       }
     }
 
+    for (const id of preuploadedDocumentIds) {
+      if (!attachedDocumentIds.includes(id)) attachedDocumentIds.push(id);
+    }
+    if (clientFilesMetadata.length > 0) {
+      filesMetadata = [...clientFilesMetadata, ...filesMetadata];
+    }
+
     const allDocumentIds = [...new Set([...uploadedDocumentIds, ...attachedDocumentIds])];
     await ensureChatSession(userId, sessionId, allDocumentIds, message, !userMessageIdToUpdate);
 
@@ -4219,7 +4273,7 @@ serve(async (req) => {
       }
     }
 
-    if (message || hasFiles || attachedContext) {
+    if (message || hasFiles || preuploadedDocumentIds.length > 0 || attachedContext) {
       const saved = await saveChatMessage({
         userId, sessionId, content: message, role: 'user',
         attachedDocumentIds: allDocumentIds.length > 0 ? allDocumentIds : null,

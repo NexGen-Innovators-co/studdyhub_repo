@@ -15,6 +15,7 @@ import { ThinkingStepsDisplay } from './ThinkingStepsDisplayModern';
 
 interface AttachedFile {
     id?: string;
+    documentId?: string;
     name: string;
     mimeType: string;
     data?: string | null;
@@ -38,7 +39,7 @@ interface MessageListProps {
     onDeleteClick: (messageId: string) => void;
     onRegenerateClick: (lastUserMessageContent: string) => void;
     onRetryClick: (originalUserMessageContent: string, failedAiMessageId: string) => void;
-    onViewContent: (type: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'threejs' | 'unknown' | 'document-text' | 'html' | 'slides', content?: string, language?: string, imageUrl?: string) => void;
+    onViewContent: (type: 'mermaid' | 'dot' | 'chartjs' | 'code' | 'image' | 'threejs' | 'unknown' | 'document-text' | 'html' | 'slides' | 'file', content?: string, language?: string, imageUrl?: string, fileMeta?: { url?: string; name?: string; mimeType?: string }) => void;
     onMermaidError: (code: string, errorType: 'syntax' | 'rendering' | 'timeout' | 'network') => void;
     onSuggestAiCorrection: (prompt: string) => void;
     onToggleUserMessageExpansion: (messageContent: string) => void;
@@ -91,6 +92,7 @@ const parseAttachedFiles = (message: Message): AttachedFile[] => {
             files = metadataArray.map((file: any) => {
                 return {
                     id: file.id,
+                    documentId: file.documentId,
                     name: file.name || 'Unknown file',
                     mimeType: file.mimeType || 'application/octet-stream',
                     url: file.url,
@@ -196,6 +198,21 @@ export const MessageList = memo(({
             if (docs.length > 0) {
                 const doc = docs[0];
 
+                if (doc.file_url) {
+                    onViewContent(
+                        'file',
+                        doc.content_extracted || undefined,
+                        undefined,
+                        undefined,
+                        {
+                            url: doc.file_url,
+                            name: doc.title || doc.file_name,
+                            mimeType: doc.file_type || doc.type,
+                        }
+                    );
+                    return;
+                }
+
                 if (doc.processing_status === 'processing') {
                     toast.info('Document is still processing, please wait.');
                     return;
@@ -206,9 +223,7 @@ export const MessageList = memo(({
                     return;
                 }
 
-                if (doc.type === 'image' && doc.file_url) {
-                    onViewContent('image', undefined, undefined, doc.file_url);
-                } else if (doc.content_extracted) {
+                if (doc.content_extracted) {
                     const extension = doc.title.split('.').pop()?.toLowerCase();
                     const languageMap: { [key: string]: string } = {
                         'js': 'javascript', 'jsx': 'javascript', 'ts': 'typescript', 'tsx': 'typescript',
@@ -249,9 +264,23 @@ export const MessageList = memo(({
             const imageUrl = file.url || (file.data ? `data:${file.mimeType};base64,${file.data}` : null);
             if (imageUrl) {
                 onViewContent('image', undefined, undefined, imageUrl);
+            } else if (file.url) {
+                onViewContent('file', file.content || undefined, undefined, undefined, {
+                    url: file.url,
+                    name: file.name,
+                    mimeType: file.mimeType,
+                });
+            } else if (file.content) {
+                onViewContent('document-text', file.content, 'text');
             } else {
                 toast.error('No image data available for preview.');
             }
+        } else if (file.url) {
+            onViewContent('file', file.content || undefined, undefined, undefined, {
+                url: file.url,
+                name: file.name,
+                mimeType: file.mimeType,
+            });
         } else if (file.type === 'document' && file.content) {
             onViewContent('document-text', file.content, 'text');
         } else {
@@ -273,10 +302,24 @@ export const MessageList = memo(({
     // Memoize attachments for all messages up front
     const memoizedAttachments = useMemo(() => {
         return messages.map(message => {
-            const attachedFiles = parseAttachedFiles(message);
-            const attachedDocumentTitles = message.attachedDocumentIds?.map(id => {
+            const attachedFiles = parseAttachedFiles(message).map(file => {
+                // Pre-uploaded files store only a document ID in metadata; resolve
+                // their preview URL / extracted text from the linked document.
+                const linkedId = file.documentId || file.id;
+                const doc = linkedId ? mergedDocuments.find(d => d.id === linkedId) : undefined;
+                if (!doc) return file;
+                return {
+                    ...file,
+                    url: file.url || (file.type === 'image' && doc.type === 'image' ? doc.file_url : undefined),
+                    content: file.content || doc.content_extracted || undefined,
+                };
+            });
+            const fileDocIds = new Set(
+                attachedFiles.map(file => file.documentId || file.id).filter(Boolean) as string[]
+            );
+            const attachedDocumentTitles = message.attachedDocumentIds?.filter(id => !fileDocIds.has(id)).map(id => {
                 const doc = mergedDocuments.find(d => d.id === id);
-                return { id, name: doc ? doc.title : 'loading document...', type: 'document' as const, doc, processing_status: doc?.processing_status, processing_error: doc?.processing_error };
+                return { id, name: doc ? doc.title : 'loading document...', type: 'document' as const, doc, imageUrl: doc?.type === 'image' ? doc.file_url : undefined, processing_status: doc?.processing_status, processing_error: doc?.processing_error };
             }) || [];
             const attachedNoteTitles = message.attachedNoteIds?.map(id => {
                 const note = mergedDocuments.find(d => d.id === id);
@@ -307,9 +350,10 @@ export const MessageList = memo(({
                 name: doc.name,
                 type: 'document' as const,
                 onClick: () => handleViewAttachedFile('documents', doc.id),
-                icon: <FileText className="h-3 w-3" />,
+                icon: doc.imageUrl ? <Image className="h-4 w-4" /> : <FileText className="h-3 w-3" />,
                 processing: doc.processing_status === 'processing' || false,
                 error: doc.processing_error || false,
+                imageUrl: doc.imageUrl,
                 doc
             })),
             ...attachedNoteTitles.map(note => ({
@@ -329,9 +373,14 @@ export const MessageList = memo(({
                     {allAttachments.map((attachment, idx) => {
                         const uniqueKey = `${message.id}-attachment-${attachment.id}-${idx}`;
 
-                        if (attachment.type === 'file' && attachment.file?.type === 'image') {
-                            const imageUrl = attachment.file.url ||
-                                (attachment.file.data ? `data:${attachment.file.mimeType};base64,${attachment.file.data}` : null);
+                        const isImageAttachment =
+                            (attachment.type === 'file' && attachment.file?.type === 'image') ||
+                            (attachment.type === 'document' && Boolean(attachment.imageUrl));
+
+                        if (isImageAttachment) {
+                            const imageUrl = attachment.type === 'file'
+                                ? (attachment.file.url || (attachment.file.data ? `data:${attachment.file.mimeType};base64,${attachment.file.data}` : null))
+                                : attachment.imageUrl;
 
                             return (
                                 <div

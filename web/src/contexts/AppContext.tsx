@@ -1208,6 +1208,146 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [state.activeChatSessionId, user, allChatMessages.length, state.chatSessions, loadSessionMessages, setIsLoadingSessionMessages]);
 
+  // Realtime sync for AI chat messages and sessions across devices
+  useEffect(() => {
+    if (!user?.id) return;
+
+    const mapRealtimeMessage = (row: any): Message => ({
+      id: row.id,
+      content: row.content ?? '',
+      role: row.role as 'user' | 'assistant',
+      timestamp: row.timestamp || new Date().toISOString(),
+      isError: row.is_error || false,
+      attachedDocumentIds: row.attached_document_ids || [],
+      attachedNoteIds: row.attached_note_ids || [],
+      session_id: row.session_id,
+      has_been_displayed: row.has_been_displayed || false,
+      files_metadata: row.files_metadata,
+      image_url: row.image_url || undefined,
+      image_mime_type: row.image_mime_type || undefined,
+      thinking_steps: row.thinking_steps || undefined,
+      isLoading: false,
+      isStreaming: false,
+    });
+
+    const upsertMessage = (incoming: Message) => {
+      setChatMessages(prev => {
+        const list = prev || [];
+        const exists = list.some(m => m.id === incoming.id);
+        if (exists) {
+          return list.map(m => m.id === incoming.id ? { ...m, ...incoming } : m);
+        }
+        // Replace a pending optimistic message from this device with the saved row
+        const optimisticIndex = list.findIndex(
+          m => m.id.startsWith('optimistic-') &&
+            m.role === incoming.role &&
+            m.session_id === incoming.session_id &&
+            (incoming.role === 'user' ? m.content === incoming.content : true)
+        );
+        if (optimisticIndex >= 0) {
+          return list.map((m, i) => i === optimisticIndex ? incoming : m);
+        }
+        return [...list, incoming];
+      });
+    };
+
+    const messageChannel = supabase
+      .channel(`ai_chat_messages_${user.id}_${state.activeChatSessionId || 'none'}`)
+      .on('postgres_changes', {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'chat_messages',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const incoming = mapRealtimeMessage(payload.new);
+        if (!incoming.session_id || incoming.session_id !== state.activeChatSessionId) return;
+        upsertMessage(incoming);
+      })
+      .on('postgres_changes', {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'chat_messages',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const incoming = mapRealtimeMessage(payload.new);
+        if (!incoming.session_id || incoming.session_id !== state.activeChatSessionId) return;
+        upsertMessage(incoming);
+      })
+      .on('postgres_changes', {
+        event: 'DELETE',
+        schema: 'public',
+        table: 'chat_messages',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const removedId = (payload.old as any)?.id;
+        if (!removedId) return;
+        setChatMessages(prev => (prev || []).filter(m => m.id !== removedId));
+      })
+      .subscribe();
+
+    const sessionChannel = supabase
+      .channel(`ai_chat_sessions_${user.id}`)
+      .on('postgres_changes', {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'chat_sessions',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const row = payload.new as any;
+        if (!row?.id) return;
+        const session: ChatSession = {
+          id: row.id,
+          title: row.title,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+          last_message_at: row.last_message_at || new Date().toISOString(),
+          document_ids: row.document_ids || [],
+          user_id: row.user_id,
+          message_count: row.message_count || 0,
+          default_folder_id: row.default_folder_id || null,
+        };
+        dispatch({ type: 'ADD_CHAT_SESSION', payload: session });
+      })
+      .on('postgres_changes', {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'chat_sessions',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const row = payload.new as any;
+        if (!row?.id) return;
+        dispatch({
+          type: 'UPDATE_CHAT_SESSION',
+          payload: {
+            id: row.id,
+            updates: {
+              title: row.title,
+              updated_at: row.updated_at,
+              last_message_at: row.last_message_at || new Date().toISOString(),
+              document_ids: row.document_ids || [],
+              message_count: row.message_count || 0,
+              default_folder_id: row.default_folder_id || null,
+            },
+          },
+        });
+      })
+      .on('postgres_changes', {
+        event: 'DELETE',
+        schema: 'public',
+        table: 'chat_sessions',
+        filter: `user_id=eq.${user.id}`,
+      }, (payload) => {
+        const removedId = (payload.old as any)?.id;
+        if (removedId) dispatch({ type: 'REMOVE_CHAT_SESSION', payload: removedId });
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(messageChannel);
+      supabase.removeChannel(sessionChannel);
+    };
+  }, [user?.id, state.activeChatSessionId, setChatMessages]);
+
   // Update selected document IDs when active session changes
   useEffect(() => {
     if (state.activeChatSessionId && state.chatSessions.length > 0) {

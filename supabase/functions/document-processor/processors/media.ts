@@ -11,7 +11,11 @@ function withCustomInstruction(prompt: string, instruction?: string | null): str
 // IMAGE
 // ============================================================================
 
-export async function processImageWithVision(file: any, geminiApiKey: string): Promise<void> {
+export async function processImageWithVision(
+  file: any,
+  geminiApiKey: string,
+  budgetMs?: number,
+): Promise<void> {
   const response = await callEnhancedGeminiAPI(
     [
       {
@@ -23,6 +27,7 @@ export async function processImageWithVision(file: any, geminiApiKey: string): P
       },
     ],
     geminiApiKey,
+    budgetMs !== undefined ? { budgetMs } : {},
   );
 
   if (response.success && response.content) {
@@ -36,7 +41,11 @@ export async function processImageWithVision(file: any, geminiApiKey: string): P
 // AUDIO
 // ============================================================================
 
-export async function processAudioWithTranscription(file: any, geminiApiKey: string): Promise<void> {
+export async function processAudioWithTranscription(
+  file: any,
+  geminiApiKey: string,
+  budgetMs?: number,
+): Promise<void> {
   const response = await callEnhancedGeminiAPI(
     [
       {
@@ -48,6 +57,7 @@ export async function processAudioWithTranscription(file: any, geminiApiKey: str
       },
     ],
     geminiApiKey,
+    budgetMs !== undefined ? { budgetMs } : {},
   );
 
   if (response.success && response.content) {
@@ -61,7 +71,11 @@ export async function processAudioWithTranscription(file: any, geminiApiKey: str
 // VIDEO
 // ============================================================================
 
-export async function processVideoWithFrameAnalysis(file: any, geminiApiKey: string): Promise<void> {
+export async function processVideoWithFrameAnalysis(
+  file: any,
+  geminiApiKey: string,
+  budgetMs?: number,
+): Promise<void> {
   const response = await callEnhancedGeminiAPI(
     [
       {
@@ -73,6 +87,7 @@ export async function processVideoWithFrameAnalysis(file: any, geminiApiKey: str
       },
     ],
     geminiApiKey,
+    budgetMs !== undefined ? { budgetMs } : {},
   );
 
   if (response.success && response.content) {

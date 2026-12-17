@@ -26,6 +26,15 @@ import { logSystemError } from '../_shared/errorLogger.ts';
 
 const STUCK_MINUTES       = 10;   // minutes before a doc is considered stuck
 const MAX_AUTO_ATTEMPTS   = 3;    // max watchdog-triggered resumes before giving up
+// Cap server-side resume rounds per watchdog invocation: each round may run an
+// AI call, so a huge unbounded loop would itself hit the 150s worker limit.
+const MAX_PARTIAL_RESUMES_PER_RUN = 6;
+// Wall-clock guards inside the watchdog invocation (worker hard limit ~150s).
+// A media resume round can spend up to ~50s in Gemini, so only start another
+// round while an entire one still fits; failed-doc retries can spend the full
+// document-processor budget (~95s), so only start one early in the run.
+const PARTIAL_RESUME_START_CUTOFF_MS = 70_000;
+const FAILED_RETRY_START_CUTOFF_MS   = 20_000;
 
 // ============================================================================
 // CORS
@@ -54,38 +63,54 @@ serve(async (req) => {
 
   const supabase  = createClient(supabaseUrl, supabaseServiceKey);
   const startTime = Date.now();
-  const results   = { stuck_rescued: 0, partial_resumed: 0, gave_up: 0, errors: 0 };
+  const results   = { stuck_rescued: 0, pending_rescued: 0, partial_resumed: 0, gave_up: 0, errors: 0 };
+
+  let partialLimit = MAX_PARTIAL_RESUMES_PER_RUN;
+  try {
+    const body = await req.json();
+    const requested = Number(body?.limit);
+    if (Number.isFinite(requested) && requested > 0) {
+      partialLimit = Math.max(1, Math.min(15, Math.floor(requested)));
+    }
+  } catch {
+    // cron invokes this with no body
+  }
 
   try {
     const stuckCutoff = new Date(Date.now() - STUCK_MINUTES * 60 * 1000).toISOString();
 
-    // ── 1. Rescue docs stuck in 'processing' ──────────────────────────────────
-    // These are docs where the Edge Function crashed or timed out after the
-    // early DB write but before the final saveFileToDatabase() write.
+    // ── 1. Rescue docs stuck in 'processing' or stale 'pending' ────────────────
+    // 'processing': worker crashed/timed out after the early DB write but before
+    // the final write. 'pending': legacy early-save rows created before the
+    // early save switched to 'processing' — nothing ever processed them.
     const { data: stuckDocs, error: stuckErr } = await supabase
       .from('documents')
-      .select('id, user_id, file_url, file_type, continuation_attempt, processing_metadata')
-      .eq('processing_status', 'processing')
-      .lt('updated_at', stuckCutoff);
+      .select('id, user_id, file_url, file_type, file_name, title, type, processing_status, continuation_attempt, processing_metadata')
+      .in('processing_status', ['processing', 'pending'])
+      .lt('updated_at', stuckCutoff)
+      .order('updated_at', { ascending: true })
+      .limit(50);
 
     if (stuckErr) throw new Error(`Stuck query failed: ${stuckErr.message}`);
 
     for (const doc of (stuckDocs ?? [])) {
       const attempts = doc.continuation_attempt ?? 0;
+      const statusLabel = doc.processing_status === 'pending' ? 'pending' : 'processing';
+      const meta = parseJsonMeta(doc.processing_metadata);
 
       try {
         if (attempts >= MAX_AUTO_ATTEMPTS) {
           // Exhausted retries — give up cleanly
           await supabase.from('documents').update({
             processing_status: 'failed',
-            processing_error:  `Watchdog: stuck in 'processing' after ${attempts} auto-rescue attempts. Use the retry button to try again.`,
+            processing_error:  `Watchdog: stuck in '${statusLabel}' after ${attempts} auto-rescue attempts. Use the retry button to try again.`,
             updated_at:        new Date().toISOString(),
           }).eq('id', doc.id);
           results.gave_up++;
-          console.log(`[watchdog] Gave up on stuck doc ${doc.id} after ${attempts} attempts`);
+          console.log(`[watchdog] Gave up on stale '${statusLabel}' doc ${doc.id} after ${attempts} attempts`);
         } else {
           // Flip to 'partial' so /resume-processing can continue it
-          const existingCursor = doc.processing_metadata?.resume_cursor;
+          const existingCursor = meta?.resume_cursor;
           const resumeCursor = existingCursor ?? (
             doc.file_type === 'application/pdf'
               ? { type: 'pdf_pages', lastPage: 0, totalPages: null, windowsProcessed: 0 }
@@ -96,7 +121,7 @@ serve(async (req) => {
             // Cannot resume without a cursor or file_url — fail it immediately
             await supabase.from('documents').update({
               processing_status: 'failed',
-              processing_error:  'Watchdog: stuck in processing with no resume cursor or file URL. Cannot recover.',
+              processing_error:  `Watchdog: stuck in '${statusLabel}' with no resume cursor or file URL. Cannot recover.`,
               updated_at:        new Date().toISOString(),
             }).eq('id', doc.id);
             results.gave_up++;
@@ -105,21 +130,23 @@ serve(async (req) => {
 
           await supabase.from('documents').update({
             processing_status:  'partial',
-            processing_error:   `Watchdog: rescued from stuck 'processing'. Auto-resume attempt ${attempts + 1}/${MAX_AUTO_ATTEMPTS}.`,
+            processing_error:   `Watchdog: rescued from stale '${statusLabel}'. Auto-resume attempt ${attempts + 1}/${MAX_AUTO_ATTEMPTS}.`,
             continuation_attempt: attempts + 1,
             processing_metadata: {
-              ...(doc.processing_metadata ?? {}),
+              ...(meta ?? {}),
               resume_cursor:        resumeCursor,
+              needsResumeProcessing: true,
               watchdog_rescued_at:  new Date().toISOString(),
             },
             updated_at: new Date().toISOString(),
           }).eq('id', doc.id);
           results.stuck_rescued++;
-          console.log(`[watchdog] Rescued stuck doc ${doc.id} (attempt ${attempts + 1})`);
+          if (doc.processing_status === 'pending') results.pending_rescued++;
+          console.log(`[watchdog] Rescued stale '${statusLabel}' doc ${doc.id} (attempt ${attempts + 1})`);
         }
       } catch (err: any) {
         results.errors++;
-        console.error(`[watchdog] Error handling stuck doc ${doc.id}:`, err.message);
+        console.error(`[watchdog] Error handling stale '${statusLabel}' doc ${doc.id}:`, err.message);
       }
     }
 
@@ -132,12 +159,19 @@ serve(async (req) => {
       .eq('processing_status', 'partial')
       .lt('updated_at', stuckCutoff)
       .not('file_url', 'is', null)
-      .neq('file_url', '');
+      .neq('file_url', '')
+      .order('updated_at', { ascending: true })
+      .limit(partialLimit);
 
     if (partialErr) throw new Error(`Partial query failed: ${partialErr.message}`);
 
     for (const doc of (partialDocs ?? [])) {
       const attempts = doc.continuation_attempt ?? 0;
+
+      if (Date.now() - startTime > PARTIAL_RESUME_START_CUTOFF_MS) {
+        console.warn('[watchdog] Wall-clock cutoff reached — deferring remaining partial resumes to next run');
+        break;
+      }
 
       try {
         if (attempts >= MAX_AUTO_ATTEMPTS) {
@@ -182,17 +216,23 @@ serve(async (req) => {
     // document-processor so its model-fallback chain gets another shot.
     const { data: failedDocs, error: failedErr } = await supabase
       .from('documents')
-      .select('id, user_id, file_url, file_type, continuation_attempt')
+      .select('id, user_id, file_url, file_type, file_name, title, file_size, continuation_attempt')
       .eq('processing_status', 'failed')
       .lt('updated_at', stuckCutoff)
       .not('file_url', 'is', null)
-      .neq('file_url', '');
+      .neq('file_url', '')
+      .order('updated_at', { ascending: true })
+      // One synchronous re-run per invocation: document-processor can itself
+      // consume its full wall-clock budget.
+      .limit(1);
 
     if (failedErr) throw new Error(`Failed query failed: ${failedErr.message}`);
 
     const results2 = { failed_retried: 0, ...results };
 
-    for (const doc of (failedDocs ?? [])) {
+    if ((failedDocs ?? []).length > 0 && Date.now() - startTime > FAILED_RETRY_START_CUTOFF_MS) {
+      console.warn('[watchdog] Skipping failed-doc retries this run — not enough wall-clock budget left for document-processor');
+    } else for (const doc of (failedDocs ?? [])) {
       const attempts = doc.continuation_attempt ?? 0;
 
       try {
@@ -219,12 +259,15 @@ serve(async (req) => {
             'apikey':        supabaseServiceKey,
           },
           body: JSON.stringify({
-            userId:   doc.user_id,
+            userId:     doc.user_id,
             documentId: doc.id,
             files: [{
               id:         doc.id,
+              idToUpdate: doc.id,
+              name:       doc.file_name ?? doc.title ?? `document-${doc.id}`,
+              mimeType:   doc.file_type,
               file_url:   doc.file_url,
-              file_type:  doc.file_type,
+              size:       doc.file_size ?? 0,
             }],
           }),
         });
@@ -286,3 +329,10 @@ serve(async (req) => {
     });
   }
 });
+
+function parseJsonMeta(raw: unknown): any {
+  if (raw && typeof raw === 'string') {
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  return raw ?? null;
+}

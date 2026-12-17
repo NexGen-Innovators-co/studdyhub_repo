@@ -4,7 +4,10 @@
 
 export const ENHANCED_PROCESSING_CONFIG = {
   MAX_INPUT_TOKENS: 1 * 1024 * 1024,
-  MAX_OUTPUT_TOKENS: 8192,
+  // Gemini 3 thinks before answering and thought tokens count against the
+  // output budget — keep generous headroom so visible extraction is not
+  // truncated mid-sentence (observed MAX_TOKENS at ~400 chars with 8192).
+  MAX_OUTPUT_TOKENS: 16384,
   CHUNK_OVERLAP: 200,
 
   INTELLIGENT_CHUNK_SIZE: 512 * 1024,
@@ -34,6 +37,19 @@ export const ENHANCED_PROCESSING_CONFIG = {
   // this deadline, always finishes at least one page, then stops at a page
   // boundary and returns a resume cursor. /resume-processing drains the rest.
   PDF_INVOCATION_BUDGET_MS: 400,
+
+  // ── Wall-clock budgets (worker hard limit is 150s → 546) ──────────────────
+  // Every Gemini fetch must be abortable: a hung model previously kept the
+  // invocation pinned until the worker killed it, leaving early-saved rows
+  // stuck as `pending`/`processing` with nothing processed.
+  GEMINI_MODEL_TIMEOUT_MS: 40_000,       // per-model fetch abort
+  GEMINI_CALL_BUDGET_MS: 90_000,         // whole model chain (+ fallback)
+  GEMINI_MIN_ATTEMPT_TIMEOUT_MS: 5_000,  // don't start a model attempt below this
+  // Whole document-processor request budget, measured from handler start.
+  // Leaves headroom for gemini-chat (the synchronous caller) to finish its own
+  // response under the same 150s worker limit, and for final DB writes.
+  PROCESSOR_WALL_CLOCK_BUDGET_MS: 95_000,
+  BATCH_SAVE_RESERVE_MS: 5_000,
 
   // Gemini accepts PDFs as inline_data inside a ~20MB JSON request; base64
   // inflates the binary by ~33%, so cap the inline fallback safely below that.

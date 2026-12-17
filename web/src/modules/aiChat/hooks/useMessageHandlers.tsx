@@ -155,11 +155,30 @@ export const useMessageHandlers = () => {
         }
       }
 
+      // Pre-uploaded attachments carry a documentId (registered + extracted by
+      // the preflight flow). They are sent as document IDs — never as base64.
+      const legacyFiles: FileData[] = (attachedFiles || []).filter(f => !f.documentId);
+      const preuploadedFiles: FileData[] = (attachedFiles || []).filter(f => !!f.documentId);
+      const preuploadedDocIds = preuploadedFiles.map(f => f.documentId as string);
+      const preuploadedMeta = preuploadedFiles.map(f => ({
+        id: f.documentId as string,
+        name: f.name,
+        mimeType: f.mimeType,
+        type: f.type,
+        size: f.size,
+        processing_status: 'completed',
+        processing_error: null,
+        documentId: f.documentId as string,
+      }));
+
       // Use selectedDocumentIds from app context as the source-of-truth
       // for attached documents when the caller doesn't provide explicit ids.
-      const finalAttachedDocumentIds = (attachedDocumentIds && attachedDocumentIds.length > 0)
-        ? attachedDocumentIds
-        : (selectedDocumentIds || []);
+      const finalAttachedDocumentIds = [...new Set([
+        ...((attachedDocumentIds && attachedDocumentIds.length > 0)
+          ? attachedDocumentIds
+          : (selectedDocumentIds || [])),
+        ...preuploadedDocIds,
+      ])];
       const finalAttachedNoteIds = attachedNoteIds || [];
 
       // Build the parts for the current user message
@@ -193,18 +212,9 @@ export const useMessageHandlers = () => {
         }
       }
 
-      // Process attached files
-      let processedFiles: FileData[] = attachedFiles || [];
-      processedFiles = await Promise.all(
-        (attachedFiles || []).map(async (file) => {
-          return new Promise<FileData>((resolve) => {
-            setTimeout(() => {
-              ////console.log(`Processing file: ${file.name}`);
-              resolve(file);
-            }, 200);
-          });
-        })
-      );
+      // Legacy (not pre-uploaded) files are still sent as content/base64.
+      const processedFiles: FileData[] = legacyFiles;
+      const allFilesMetadata = [...processedFiles, ...preuploadedMeta];
 
       processedFiles.forEach(file => {
         if (file.content) {
@@ -294,7 +304,7 @@ export const useMessageHandlers = () => {
         has_been_displayed: true,
         image_url: imageUrl,
         image_mime_type: imageMimeType,
-        files_metadata: processedFiles.length > 0 ? JSON.stringify(processedFiles) : undefined,
+        files_metadata: allFilesMetadata.length > 0 ? JSON.stringify(allFilesMetadata) : undefined,
       };
 
       // Create optimistic AI message with special loading flag
@@ -359,6 +369,8 @@ export const useMessageHandlers = () => {
           message: messageContent || '',
           messageParts: currentMessageParts,
           files: processedFiles,
+          preuploadedDocumentIds: preuploadedDocIds,
+          filesMetadata: preuploadedMeta,
           attachedDocumentIds: finalAttachedDocumentIds,
           attachedNoteIds: finalAttachedNoteIds,
           courseContext: currentCourse || null,
@@ -541,6 +553,8 @@ export const useMessageHandlers = () => {
             message: messageContent || '',
             messageParts: currentMessageParts,
             files: processedFiles,
+            preuploadedDocumentIds: preuploadedDocIds,
+            filesMetadata: preuploadedMeta,
             attachedDocumentIds: finalAttachedDocumentIds,
             attachedNoteIds: finalAttachedNoteIds,
             courseContext: currentCourse || null,
@@ -576,7 +590,7 @@ export const useMessageHandlers = () => {
           has_been_displayed: true,
           image_url: imageUrl,
           image_mime_type: imageMimeType,
-          files_metadata: processedFiles.length > 0 ? JSON.stringify(processedFiles) : undefined,
+          files_metadata: allFilesMetadata.length > 0 ? JSON.stringify(allFilesMetadata) : undefined,
         };
 
         const realAiMessage: Message = {
