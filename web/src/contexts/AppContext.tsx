@@ -31,6 +31,7 @@ import { useEducationContext } from '../modules/onboarding/hooks/useEducationCon
 import { useEducatorPermissions } from '../modules/educator/hooks/useEducatorPermissions';
 import type { UserEducationContext, EducatorPermissions } from '../types/Education';
 import { chatService } from '../services/chatService';
+import { STREAM_BROADCAST_EVENT, REMOTE_STREAM_PREFIX, getRealtimeClientId, getStreamChannelName } from '../modules/aiChat/utils/streamRealtime';
 
 // Context interface
 interface AppContextType extends AppState {
@@ -201,6 +202,7 @@ interface SupabaseChatMessage {
   session_id: string;
   has_been_displayed: boolean;
   files_metadata: any;
+  thinking_steps?: any[] | null;
 }
 
 // Helper function for timeout handling
@@ -811,7 +813,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const { data, error } = await withTimeout<SupabaseChatMessage[]>(
         supabase
           .from('chat_messages')
-          .select('id, content, role, timestamp, is_error, attached_document_ids, attached_note_ids, session_id, has_been_displayed, files_metadata')
+          .select('id, content, role, timestamp, is_error, attached_document_ids, attached_note_ids, session_id, has_been_displayed, files_metadata, thinking_steps, image_url, image_mime_type')
           .eq('session_id', sessionId)
           .order('timestamp', { ascending: false })
           .limit(CHAT_MESSAGES_PER_PAGE),
@@ -845,6 +847,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         session_id: msg.session_id,
         has_been_displayed: msg.has_been_displayed || false,
         files_metadata: msg.files_metadata,
+        thinking_steps: msg.thinking_steps || undefined,
+        image_url: msg.image_url || undefined,
+        image_mime_type: msg.image_mime_type || undefined,
         isLoading: false
       }));
 
@@ -926,10 +931,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         isError: msg.is_error || false,
         attachedDocumentIds: msg.attached_document_ids || [],
         attachedNoteIds: msg.attached_note_ids || [],
-        imageUrl: msg.image_url || undefined,
-        imageMimeType: msg.image_mime_type || undefined,
+        image_url: msg.image_url || undefined,
+        image_mime_type: msg.image_mime_type || undefined,
         session_id: msg.session_id,
         has_been_displayed: msg.has_been_displayed || false,
+        thinking_steps: msg.thinking_steps || undefined,
       })).reverse();
 
       setChatMessages(prevAllMessages => {
@@ -1081,9 +1087,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const handleMessageUpdate = useCallback((updatedMessage: Message) => {
     setChatMessages(prevMessages =>
-      prevMessages.map(msg =>
-        msg.id === updatedMessage.id ? updatedMessage : msg
-      )
+      prevMessages.map(msg => {
+        if (msg.id !== updatedMessage.id) return msg;
+        // Never let a stale callback wipe the text of an assistant message.
+        if (msg.role === 'assistant' && msg.content && !updatedMessage.content) {
+          return { ...updatedMessage, content: msg.content, thinking_steps: updatedMessage.thinking_steps?.length ? updatedMessage.thinking_steps : msg.thinking_steps };
+        }
+        return updatedMessage;
+      })
     );
   }, [setChatMessages]);
 
@@ -1212,6 +1223,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!user?.id) return;
 
+    const REALTIME_CLIENT_ID = getRealtimeClientId();
+    const activeSessionId = state.activeChatSessionId;
+
     const mapRealtimeMessage = (row: any): Message => ({
       id: row.id,
       content: row.content ?? '',
@@ -1230,13 +1244,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
       isStreaming: false,
     });
 
+    // Keep local rich fields when a realtime row is lighter than the local copy.
+    const preserveRichFields = (existing: Message, incoming: Message): Message => {
+      if (existing.role !== 'assistant' || incoming.role !== 'assistant') return incoming;
+      const merged = { ...existing, ...incoming };
+      if (!incoming.content && existing.content) merged.content = existing.content;
+      if ((!incoming.thinking_steps || incoming.thinking_steps.length === 0) && existing.thinking_steps?.length) {
+        merged.thinking_steps = existing.thinking_steps;
+      }
+      if (!incoming.modelLabel && existing.modelLabel) merged.modelLabel = existing.modelLabel;
+      return merged;
+    };
+
     const upsertMessage = (incoming: Message) => {
       setChatMessages(prev => {
-        const list = prev || [];
-        const exists = list.some(m => m.id === incoming.id);
-        if (exists) {
-          return list.map(m => m.id === incoming.id ? { ...m, ...incoming } : m);
+        let list = prev || [];
+
+        // A saved assistant row replaces any live remote placeholder for this session.
+        if (incoming.role === 'assistant') {
+          list = list.filter(m => !(
+            m.role === 'assistant' &&
+            m.id.startsWith(REMOTE_STREAM_PREFIX) &&
+            m.session_id === incoming.session_id
+          ));
         }
+
+        const existing = list.find(m => m.id === incoming.id);
+        if (existing) {
+          return list.map(m => m.id === incoming.id ? preserveRichFields(m, incoming) : m);
+        }
+
         // Replace a pending optimistic message from this device with the saved row
         const optimisticIndex = list.findIndex(
           m => m.id.startsWith('optimistic-') &&
@@ -1245,14 +1282,96 @@ export function AppProvider({ children }: { children: ReactNode }) {
             (incoming.role === 'user' ? m.content === incoming.content : true)
         );
         if (optimisticIndex >= 0) {
-          return list.map((m, i) => i === optimisticIndex ? incoming : m);
+          const pending = list[optimisticIndex];
+          if (incoming.role === 'assistant' && !incoming.content && !incoming.isError) {
+            // Never wipe an active local stream with an empty row.
+            if (pending.content || pending.thinking_steps?.length) return list;
+            return list.map((m, i) => i === optimisticIndex ? { ...pending, ...incoming, isLoading: false } : m);
+          }
+          const replacement = incoming.role === 'assistant' ? preserveRichFields(pending, incoming) : incoming;
+          return list.map((m, i) => i === optimisticIndex ? replacement : m);
         }
         return [...list, incoming];
       });
     };
 
+    // Live stream broadcast from the device that is generating the reply.
+    const handleStreamBroadcast = (payload: any) => {
+      if (!payload || payload.senderId === REALTIME_CLIENT_ID) return;
+      if (!payload.sessionId || payload.sessionId !== activeSessionId) return;
+      if (!payload.streamId) return;
+      const remoteId = `${REMOTE_STREAM_PREFIX}${payload.streamId}`;
+      const eventType = payload.type;
+
+      if (eventType === 'stream_error' || eventType === 'stream_stop') {
+        setChatMessages(prev => (prev || []).filter(m => m.id !== remoteId));
+        return;
+      }
+
+      setChatMessages(prev => {
+        const list = prev || [];
+        const index = list.findIndex(m => m.id === remoteId);
+        // Do not create a placeholder if the final saved row already exists.
+        const hasFinalAssistant = eventType === 'stream_done' && list.some(
+          m => m.role === 'assistant' && m.session_id === payload.sessionId && m.id === payload.aiMessageId
+        );
+        if (hasFinalAssistant) return list.filter(m => m.id !== remoteId);
+
+        const base: Message = index >= 0 ? list[index] : {
+          id: remoteId,
+          content: '',
+          role: 'assistant',
+          timestamp: payload.timestamp || new Date().toISOString(),
+          isError: false,
+          attachedDocumentIds: [],
+          attachedNoteIds: [],
+          session_id: payload.sessionId,
+          has_been_displayed: false,
+          isLoading: true,
+          isStreaming: true,
+          thinking_steps: [],
+        };
+
+        let next: Message = base;
+        if (eventType === 'stream_start') {
+          next = { ...base, isLoading: true, isStreaming: true };
+        } else if (eventType === 'thinking_step') {
+          next = {
+            ...base,
+            thinking_steps: Array.isArray(payload.thinkingSteps) ? payload.thinkingSteps : base.thinking_steps,
+            isLoading: !base.content,
+            isStreaming: true,
+          };
+        } else if (eventType === 'content_chunk') {
+          next = {
+            ...base,
+            content: typeof payload.content === 'string' ? payload.content : base.content,
+            isLoading: false,
+            isStreaming: true,
+          };
+        } else if (eventType === 'stream_done') {
+          next = {
+            ...base,
+            content: typeof payload.response === 'string' && payload.response ? payload.response : base.content,
+            thinking_steps: Array.isArray(payload.thinkingSteps) && payload.thinkingSteps.length > 0 ? payload.thinkingSteps : base.thinking_steps,
+            isLoading: false,
+            isStreaming: false,
+            has_been_displayed: true,
+            timestamp: payload.timestamp || base.timestamp,
+            model: payload.modelUsed || base.model,
+            modelLabel: payload.modelLabel || base.modelLabel,
+          };
+        } else {
+          return list;
+        }
+
+        if (index >= 0) return list.map((m, i) => i === index ? next : m);
+        return [...list, next];
+      });
+    };
+
     const messageChannel = supabase
-      .channel(`ai_chat_messages_${user.id}_${state.activeChatSessionId || 'none'}`)
+      .channel(`ai_chat_messages_${user.id}_${activeSessionId || 'none'}`)
       .on('postgres_changes', {
         event: 'INSERT',
         schema: 'public',
@@ -1260,7 +1379,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         filter: `user_id=eq.${user.id}`,
       }, (payload) => {
         const incoming = mapRealtimeMessage(payload.new);
-        if (!incoming.session_id || incoming.session_id !== state.activeChatSessionId) return;
+        if (!incoming.session_id || incoming.session_id !== activeSessionId) return;
         upsertMessage(incoming);
       })
       .on('postgres_changes', {
@@ -1270,7 +1389,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         filter: `user_id=eq.${user.id}`,
       }, (payload) => {
         const incoming = mapRealtimeMessage(payload.new);
-        if (!incoming.session_id || incoming.session_id !== state.activeChatSessionId) return;
+        if (!incoming.session_id || incoming.session_id !== activeSessionId) return;
         upsertMessage(incoming);
       })
       .on('postgres_changes', {
@@ -1282,6 +1401,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const removedId = (payload.old as any)?.id;
         if (!removedId) return;
         setChatMessages(prev => (prev || []).filter(m => m.id !== removedId));
+      })
+      .subscribe();
+
+    const streamChannel = supabase
+      .channel(getStreamChannelName(user.id, activeSessionId || 'none'))
+      .on('broadcast', { event: STREAM_BROADCAST_EVENT }, (message) => {
+        handleStreamBroadcast((message as any)?.payload);
       })
       .subscribe();
 
@@ -1345,6 +1471,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => {
       supabase.removeChannel(messageChannel);
       supabase.removeChannel(sessionChannel);
+      supabase.removeChannel(streamChannel);
     };
   }, [user?.id, state.activeChatSessionId, setChatMessages]);
 

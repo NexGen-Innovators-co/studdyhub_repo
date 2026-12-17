@@ -4,6 +4,9 @@ import { supabase } from '@/integrations/supabase/client';
 
 
 import { supabaseUrl } from '@/integrations/supabase/client';
+import { STREAM_BROADCAST_EVENT, getRealtimeClientId, getStreamChannelName } from '../utils/streamRealtime';
+
+const REALTIME_CLIENT_ID = getRealtimeClientId();
 
 interface StreamingState {
   isStreaming: boolean;
@@ -71,12 +74,40 @@ export const useStreamingChat = (): StreamingChatHook => {
     content: '',
     isDone: false,
   });
+  const broadcastRef = useRef<{
+    channel: any;
+    streamId: string;
+    send: (type: string, payload?: Record<string, any>) => void;
+    finished: boolean;
+  } | null>(null);
+  const contentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const closeBroadcast = useCallback(() => {
+    if (contentTimerRef.current) {
+      clearTimeout(contentTimerRef.current);
+      contentTimerRef.current = null;
+    }
+    const b = broadcastRef.current;
+    if (b) {
+      broadcastRef.current = null;
+      // Delay removal so the final broadcast event can leave the socket.
+      setTimeout(() => {
+        try { supabase.removeChannel(b.channel); } catch { /* ignore */ }
+      }, 1000);
+    }
+  }, []);
 
   const stopStreaming = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    const b = broadcastRef.current;
+    if (b && !b.finished) {
+      b.finished = true;
+      b.send('stream_stop', {});
+    }
+    closeBroadcast();
     setStreamingState(prev => ({
       ...prev,
       isStreaming: false,
@@ -87,7 +118,7 @@ export const useStreamingChat = (): StreamingChatHook => {
     isPausedRef.current = false;
     bufferRef.current = [];
     // Note: We don't reset accumulatedDataRef here because onComplete might need it
-  }, []);
+  }, [closeBroadcast]);
 
   const pauseStreaming = useCallback(() => {
     setStreamingState(prev => ({ ...prev, isPaused: true }));
@@ -126,6 +157,44 @@ export const useStreamingChat = (): StreamingChatHook => {
       if (authError || !session) {
         throw new Error('Authentication required for streaming');
       }
+
+      // Join the per-session broadcast channel so other devices can show the
+      // live thinking steps and streamed text.
+      const streamId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `stream-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const streamChannel = supabase.channel(getStreamChannelName(params.userId, params.sessionId));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        const timer = setTimeout(finish, 1000);
+        streamChannel.subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            clearTimeout(timer);
+            finish();
+          }
+        });
+      });
+      broadcastRef.current = {
+        channel: streamChannel,
+        streamId,
+        finished: false,
+        send: (type: string, payload: Record<string, any> = {}) => {
+          try {
+            streamChannel.send({
+              type: 'broadcast',
+              event: STREAM_BROADCAST_EVENT,
+              payload: {
+                type,
+                streamId,
+                senderId: REALTIME_CLIENT_ID,
+                sessionId: params.sessionId,
+                ...payload,
+              },
+            });
+          } catch { /* broadcast is best-effort */ }
+        },
+      };
 
       // Build the URL for the edge function with streaming enabled
       const functionUrl = `${supabaseUrl}/functions/v1/gemini-chat`;
@@ -175,6 +244,9 @@ export const useStreamingChat = (): StreamingChatHook => {
         }
         throw new Error('Invalid response format');
       }
+
+      // Let other devices show a live placeholder before the first token arrives.
+      broadcastRef.current?.send('stream_start', { timestamp: new Date().toISOString() });
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -250,20 +322,56 @@ export const useStreamingChat = (): StreamingChatHook => {
                 case 'thinking_step':
                   accumulatedDataRef.current.thinkingSteps.push(data);
                   params.onThinkingStep(data);
+                  broadcastRef.current?.send('thinking_step', {
+                    thinkingSteps: accumulatedDataRef.current.thinkingSteps,
+                  });
                   break;
-                case 'content_chunk':
+                case 'content_chunk': {
                   accumulatedDataRef.current.content += (data.content || data.chunk || '');
                   params.onContentChunk(data.content || data.chunk || '');
+                  // Throttle full-content snapshots so late joiners catch up.
+                  if (broadcastRef.current && !contentTimerRef.current) {
+                    contentTimerRef.current = setTimeout(() => {
+                      contentTimerRef.current = null;
+                      broadcastRef.current?.send('content_chunk', {
+                        content: accumulatedDataRef.current.content,
+                      });
+                    }, 150);
+                  }
                   break;
-                case 'done':
+                }
+                case 'done': {
                   accumulatedDataRef.current.isDone = true;
+                  if (contentTimerRef.current) {
+                    clearTimeout(contentTimerRef.current);
+                    contentTimerRef.current = null;
+                  }
+                  const broadcast = broadcastRef.current;
+                  if (broadcast) {
+                    broadcast.send('content_chunk', { content: accumulatedDataRef.current.content });
+                    broadcast.send('stream_done', {
+                      response: data.response || accumulatedDataRef.current.content,
+                      thinkingSteps: accumulatedDataRef.current.thinkingSteps,
+                      aiMessageId: data.aiMessageId,
+                      modelUsed: data.modelUsed,
+                      modelLabel: data.modelLabel,
+                      timestamp: data.aiMessageTimestamp || new Date().toISOString(),
+                    });
+                    broadcast.finished = true;
+                  }
                   params.onComplete(data);
                   clearInterval(timeoutCheck);
                   stopStreaming();
                   return true;
+                }
                 case 'error': {
                   // Surface backend errors to the user instead of silently swallowing them
                   const errMsg = data.error || data.message || 'Unknown streaming error';
+                  const broadcast = broadcastRef.current;
+                  if (broadcast) {
+                    broadcast.send('stream_error', { error: errMsg });
+                    broadcast.finished = true;
+                  }
                   setStreamingState({
                     isStreaming: false,
                     isPaused: false,
@@ -290,6 +398,16 @@ export const useStreamingChat = (): StreamingChatHook => {
       if (!accumulatedDataRef.current.isDone) {
         if (accumulatedDataRef.current.content || accumulatedDataRef.current.thinkingSteps.length > 0) {
           // INTERRUPTED but has data - act as if complete with what we have
+          const broadcast = broadcastRef.current;
+          if (broadcast) {
+            broadcast.send('content_chunk', { content: accumulatedDataRef.current.content });
+            broadcast.send('stream_done', {
+              response: accumulatedDataRef.current.content,
+              thinkingSteps: accumulatedDataRef.current.thinkingSteps,
+              timestamp: new Date().toISOString(),
+            });
+            broadcast.finished = true;
+          }
           params.onComplete({
             response: accumulatedDataRef.current.content,
             thinkingSteps: accumulatedDataRef.current.thinkingSteps,
@@ -300,6 +418,11 @@ export const useStreamingChat = (): StreamingChatHook => {
         } else {
           // Stream ended with no content and no done event — edge function likely timed out
           const errMsg = 'The AI took too long to respond. Please try again.';
+          const broadcast = broadcastRef.current;
+          if (broadcast) {
+            broadcast.send('stream_error', { error: errMsg });
+            broadcast.finished = true;
+          }
           setStreamingState({
             isStreaming: false,
             isPaused: false,
@@ -321,6 +444,12 @@ export const useStreamingChat = (): StreamingChatHook => {
 
       const errorMessage = error.message || 'Unknown streaming error';
       //console.error('❌ [Streaming] Fatal error:', error);
+
+      const broadcast = broadcastRef.current;
+      if (broadcast) {
+        broadcast.send('stream_error', { error: errorMessage });
+        broadcast.finished = true;
+      }
 
       setStreamingState({
         isStreaming: false,

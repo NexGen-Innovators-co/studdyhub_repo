@@ -422,23 +422,37 @@ export const useMessageHandlers = () => {
                 .in('id', [userMessageId, aiMessageId])
                 .order('timestamp', { ascending: true });
 
+              const fallbackContent = finalData.response || accumulatedDataRef.current?.content || '';
+
               if (!error && messages) {
-                // Map DB snake_case to frontend camelCase
-                const mappedMessages = messages.map((msg: any) => ({
-                  ...msg,
-                  attachedDocumentIds: msg.attached_document_ids || [],
-                  attachedNoteIds: msg.attached_note_ids || [],
-                  // Inject model info from backend response for assistant messages
-                  ...(msg.role === 'assistant' && finalData.modelLabel ? {
-                    model: finalData.modelUsed,
-                    modelLabel: finalData.modelLabel,
-                  } : {}),
-                }));
+                // Map DB snake_case to frontend camelCase and never let an empty
+                // saved row replace text that was already streamed to the user.
+                const mappedMessages = messages.map((msg: any) => {
+                  const isAssistant = msg.role === 'assistant';
+                  const content = isAssistant && !msg.content ? fallbackContent : msg.content;
+                  return {
+                    ...msg,
+                    content,
+                    isError: msg.is_error || false,
+                    isLoading: false,
+                    isStreaming: false,
+                    attachedDocumentIds: msg.attached_document_ids || [],
+                    attachedNoteIds: msg.attached_note_ids || [],
+                    thinking_steps: (isAssistant && (msg.thinking_steps?.length ? msg.thinking_steps : accumulatedDataRef.current?.thinkingSteps)) || msg.thinking_steps || undefined,
+                    // Inject model info from backend response for assistant messages
+                    ...(isAssistant && finalData.modelLabel ? {
+                      model: finalData.modelUsed,
+                      modelLabel: finalData.modelLabel,
+                    } : {}),
+                  };
+                });
 
                 // Replace or insert mapped messages into existing UI messages
                 setChatMessages(prev => {
                   const prevList = (prev || []).filter(pm =>
-                    pm.id !== optimisticUserMessageId && pm.id !== optimisticAiMessageId
+                    pm.id !== optimisticUserMessageId &&
+                    pm.id !== optimisticAiMessageId &&
+                    !(pm.role === 'assistant' && pm.id.startsWith('remote-ai-') && pm.session_id === currentSessionId)
                   );
                   const result = prevList.map(pm => {
                     const found = mappedMessages.find(mm => mm.id === pm.id);
@@ -454,8 +468,23 @@ export const useMessageHandlers = () => {
                 //console.error('Error fetching final messages:', error);
                 // Fallback: create messages from finalData and merge in-place
                 const realUserMessage: Message = {
+                  id: userMessageId || optimisticUserMessageId,
+                  content: messageContent || '[Files attached]',
+                  role: 'user',
+                  timestamp: finalData.userMessageTimestamp || optimisticUserMessage.timestamp,
+                  isError: false,
+                  attachedDocumentIds: finalAttachedDocumentIds,
+                  attachedNoteIds: finalAttachedNoteIds,
+                  session_id: currentSessionId,
+                  has_been_displayed: true,
+                  image_url: imageUrl,
+                  image_mime_type: imageMimeType,
+                  files_metadata: allFilesMetadata.length > 0 ? JSON.stringify(allFilesMetadata) : undefined,
+                };
+
+                const finalMessage: Message = {
                   id: aiMessageId,
-                  content: finalData.response,
+                  content: fallbackContent,
                   role: 'assistant',
                   timestamp: finalData.aiMessageTimestamp || new Date().toISOString(),
                   isError: false,
@@ -463,6 +492,11 @@ export const useMessageHandlers = () => {
                   attachedNoteIds: finalAttachedNoteIds,
                   session_id: currentSessionId,
                   has_been_displayed: false,
+                  isLoading: false,
+                  isStreaming: false,
+                  thinking_steps: accumulatedDataRef.current?.thinkingSteps || [],
+                  model: finalData.modelUsed,
+                  modelLabel: finalData.modelLabel,
                   images: Array.isArray(finalData.images) ? finalData.images : [],
                   executedActions: Array.isArray(finalData.executedActions) ? finalData.executedActions : [],
                   image_url: (Array.isArray(finalData.images) && finalData.images.length > 0 && finalData.images[0])
@@ -473,27 +507,13 @@ export const useMessageHandlers = () => {
                         ? finalData.response
                         : null,
                   image_mime_type: imageMimeType,
-                  files_metadata: undefined,
-                };
-
-                const finalMessage: Message = {
-                  id: aiMessageId,
-                  content: finalData.response,
-                  role: 'assistant',
-                  timestamp: finalData.aiMessageTimestamp || new Date().toISOString(),
-                  isError: false,
-                  attachedDocumentIds: finalAttachedDocumentIds,
-                  attachedNoteIds: finalAttachedNoteIds,
-                  session_id: currentSessionId,
-                  has_been_displayed: false,
-                  thinking_steps: accumulatedDataRef.current?.thinkingSteps || [],
-                  model: finalData.modelUsed,
-                  modelLabel: finalData.modelLabel,
                 };
 
                 setChatMessages(prev => {
                   const prevList = (prev || []).filter(pm =>
-                    pm.id !== optimisticUserMessageId && pm.id !== optimisticAiMessageId
+                    pm.id !== optimisticUserMessageId &&
+                    pm.id !== optimisticAiMessageId &&
+                    !(pm.role === 'assistant' && pm.id.startsWith('remote-ai-') && pm.session_id === currentSessionId)
                   );
                   const replacements = [realUserMessage, finalMessage];
                   const result = prevList.map(pm => {

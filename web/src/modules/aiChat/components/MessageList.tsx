@@ -591,7 +591,7 @@ export const MessageList = memo(({
                                     onViewDiagram={onViewContent}
                                     onToggleUserMessageExpansion={onToggleUserMessageExpansion}
                                     expandedMessages={expandedMessages}
-                                    enableTyping={enableTypingAnimation && !isLoading}
+                                    enableTyping={enableTypingAnimation && !isLoading && !message.isStreaming && !message.id.startsWith('optimistic-ai-') && !message.id.startsWith('remote-ai-')}
                                     isLastMessage={isLastMessage}
                                     onTypingComplete={onMarkMessageDisplayed}
                                     isAlreadyTyped={message.has_been_displayed}
@@ -610,6 +610,13 @@ export const MessageList = memo(({
                                 </div>
                             )}
                         </>
+                    )}
+
+                    {/* Safety fallback: never leave an empty assistant bubble with no text. */}
+                    {!message.content && !message.isLoading && !message.isStreaming && !message.id.startsWith('optimistic-ai-') && !message.id.startsWith('remote-ai-') && (
+                        <p className="text-sm text-slate-500 dark:text-gray-400 font-claude my-2">
+                            No response text was saved for this message. Use regenerate to get the reply again.
+                        </p>
                     )}
                 </>
             );
