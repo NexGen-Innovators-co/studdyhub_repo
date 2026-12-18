@@ -4,6 +4,20 @@ import { UserContextService } from './context-service.ts';
 import { EnhancedPromptEngine } from './prompt-engine.ts';
 import { StuddyHubActionsService } from './actions-service.ts';
 import { AgenticCore, type UserIntent } from './agentic-core.ts';
+import {
+  runTutorTurn,
+  normalizeTutorState,
+  normalizeTutorProfile,
+  shouldActivateTutor,
+  buildCompactDocumentReference,
+  finalizeTutorStateAfterReply,
+  updateTutorProfile,
+  emptyTutorProfile,
+  type TutorState,
+  type TutorProfile,
+  type TutorDocument,
+  type TutorTurnResult
+} from './tutor-engine.ts';
 import { createStreamResponse, StreamingHandler } from './streaming-handler.ts';
 import { createSubscriptionValidator, createErrorResponse } from '../utils/subscription-validator.ts';
 import { executeParsedActions, runAction, getFriendlyActionLabel, extractPendingConfirmationInfo, isExplicitConfirmationMessage, isConfirmationDeclineMessage } from './actions_helper.ts';
@@ -988,6 +1002,40 @@ function serializeContentsForPlanner(contents: any[]): string {
 // ─────────────────────────────────────────────────────────────────────────────
 // GEMINI API — CORE (with quota circuit-breaker)
 // ─────────────────────────────────────────────────────────────────────────────
+function extractGeminiText(data: any): string {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : ''))
+    .join('');
+}
+
+function extractGeminiTextFromStreamText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed);
+    const text = extractGeminiText(parsed);
+    if (text) return text;
+  } catch (_) { /* not plain JSON */ }
+  let out = '';
+  for (const line of trimmed.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t.startsWith('data:')) continue;
+    const payload = t.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    try {
+      out += extractGeminiText(JSON.parse(payload));
+    } catch (_) { /* skip bad line */ }
+  }
+  if (out) return out;
+  try {
+    const arr = JSON.parse(trimmed);
+    if (Array.isArray(arr)) return arr.map(extractGeminiText).join('');
+  } catch (_) { /* ignore */ }
+  return '';
+}
+
 async function callGeminiOnce(
   model: string,
   requestBody: any,
@@ -1011,7 +1059,7 @@ async function callGeminiOnce(
     const duration = Date.now() - start;
     if (response.ok) {
       const data = await response.json();
-      const content = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      const content = extractGeminiText(data);
       if (content) {
         console.log(`[callGeminiOnce] [SUCCESS] model=${model} succeeded in ${duration}ms. Response length: ${content.length} chars.`);
         return { ok: true, content };
@@ -1062,7 +1110,7 @@ async function callGeminiOnceWithoutCircuitBreaker(
     const duration = Date.now() - start;
     if (response.ok) {
       const data = await response.json();
-      const content = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      const content = extractGeminiText(data);
       if (content) {
         console.log(`[callGeminiOnceNoCB] [SUCCESS] model=${model} succeeded in ${duration}ms. Response length: ${content.length} chars.`);
         return { ok: true, content };
@@ -1252,7 +1300,7 @@ async function callEnhancedGeminiAPI(
   // We keep them for backward compatibility but they may be ignored.
   const requestBody: any = {
     contents,
-    generationConfig: { temperature: 0.7, maxOutputTokens: 8192, topK: 40, topP: 0.95, ...generationConfig }
+    generationConfig: { temperature: 0.7, maxOutputTokens: 16384, topK: 40, topP: 0.95, ...generationConfig }
   };
   if (systemInstruction) requestBody.systemInstruction = systemInstruction;
 
@@ -1336,7 +1384,7 @@ async function callEnhancedGeminiAPIStream(
   const { systemInstruction, ...generationConfig } = configOverrides;
   const requestBody: any = {
     contents,
-    generationConfig: { temperature: 0.7, maxOutputTokens: 8192, ...generationConfig }
+    generationConfig: { temperature: 0.7, maxOutputTokens: 16384, ...generationConfig }
   };
   if (systemInstruction) requestBody.systemInstruction = systemInstruction;
 
@@ -1347,19 +1395,19 @@ async function callEnhancedGeminiAPIStream(
       continue;
     }
     console.log(`[callEnhancedGeminiAPIStream] [ATTEMPT] Requesting stream from model: ${model}`);
-    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
     const start = Date.now();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30_000);
-    const resp = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody),
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), 90_000);
+      const resp = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal
+      });
 
       const duration = Date.now() - start;
       if (!resp.ok) {
@@ -1377,59 +1425,104 @@ async function callEnhancedGeminiAPIStream(
           message: `Gemini streaming ${model} HTTP ${resp.status}`,
           details: { model, status: resp.status }
         });
+        if (timeoutId) clearTimeout(timeoutId);
         continue;
       }
 
       console.log(`[callEnhancedGeminiAPIStream] [STREAM_OPEN] Successfully connected to model=${model} in ${duration}ms. Reading chunks...`);
       const reader = resp.body?.getReader();
       if (!reader) {
-        console.warn(`[callEnhancedGeminiAPIStream] [NO_READER] model=${model} body reader unavailable. Reading as JSON...`);
-        const data = await resp.json();
-        const extracted = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        console.warn(`[callEnhancedGeminiAPIStream] [NO_READER] model=${model} body reader unavailable. Reading as text...`);
+        const raw = await resp.text();
+        const extracted = extractGeminiTextFromStreamText(raw);
         if (extracted) {
-          console.log(`[callEnhancedGeminiAPIStream] [JSON_SUCCESS] model=${model} JSON response read. Characters: ${extracted.length}`);
+          console.log(`[callEnhancedGeminiAPIStream] [TEXT_SUCCESS] model=${model} response read. Characters: ${extracted.length}`);
           await onChunk(extracted);
           return { success: true, content: extracted, modelUsed: model };
         }
+        if (timeoutId) clearTimeout(timeoutId);
         continue;
       }
 
       const decoder = new TextDecoder();
       let done = false;
-      let accumulated = '';
       let chunkCount = 0;
+      let accumulated = '';
+      let rawAll = '';
+      let lineBuffer = '';
+      let streamFinishReason = '';
+
+      const handleDataPayload = async (payload: string) => {
+        const trimmed = payload.trim();
+        if (!trimmed || trimmed === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(trimmed);
+          const candidate = parsed?.candidates?.[0];
+          if (candidate?.finishReason) streamFinishReason = String(candidate.finishReason);
+          if (parsed?.promptFeedback?.blockReason) {
+            console.warn(`[callEnhancedGeminiAPIStream] [BLOCKED] model=${model} blockReason=${parsed.promptFeedback.blockReason}`);
+          }
+          if (parsed?.error) {
+            console.warn(`[callEnhancedGeminiAPIStream] [SSE_ERROR] model=${model}:`, JSON.stringify(parsed.error).slice(0, 200));
+          }
+          const text = extractGeminiText(parsed);
+          if (text) {
+            accumulated += text;
+            chunkCount++;
+            try {
+              await onChunk(text);
+            } catch (e) {
+              console.warn(`[callEnhancedGeminiAPIStream] [ONCHUNK_ERROR] Error in onChunk at chunk #${chunkCount}:`, e);
+            }
+          }
+        } catch (_) {
+          // Ignore partial or non-JSON SSE lines.
+        }
+      };
 
       while (!done) {
         const { value, done: rdone } = await reader.read();
         done = rdone;
-        if (value) {
-          chunkCount++;
-          const chunkText = decoder.decode(value, { stream: !done });
-          try {
-            await onChunk(chunkText);
-          } catch (e) {
-            console.warn(`[callEnhancedGeminiAPIStream] [ONCHUNK_ERROR] Error in onChunk at chunk #${chunkCount}:`, e);
+        if (!value) continue;
+        const decoded = decoder.decode(value, { stream: !done });
+        rawAll += decoded;
+        lineBuffer += decoded;
+        let nlIndex = lineBuffer.indexOf('\n');
+        while (nlIndex >= 0) {
+          const line = lineBuffer.slice(0, nlIndex).replace(/\r$/, '');
+          lineBuffer = lineBuffer.slice(nlIndex + 1);
+          if (line.startsWith('data:')) {
+            await handleDataPayload(line.slice(5));
           }
-          accumulated += chunkText;
+          nlIndex = lineBuffer.indexOf('\n');
+        }
+      }
+      if (lineBuffer.trim().startsWith('data:')) {
+        await handleDataPayload(lineBuffer.trim().slice(5));
+      }
+
+      if (timeoutId) clearTimeout(timeoutId);
+
+      // If the server returned one plain JSON body instead of SSE events, parse it now.
+      if (!accumulated && rawAll.trim()) {
+        const fallbackText = extractGeminiTextFromStreamText(rawAll);
+        if (fallbackText) {
+          accumulated = fallbackText;
+          await onChunk(fallbackText);
         }
       }
 
-      console.log(`[callEnhancedGeminiAPIStream] [STREAM_COMPLETE] model=${model} finished streaming. Chunks: ${chunkCount}, Total chars: ${accumulated.length}`);
-
-      try {
-        const parsed = JSON.parse(accumulated);
-        const extracted = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (extracted) {
-          console.log(`[callEnhancedGeminiAPIStream] [PARSED_SUCCESS] Successfully parsed final response from accumulated JSON: ${extracted.length} chars.`);
-          return { success: true, content: extracted, modelUsed: model };
-        }
-      } catch (_) {
-        if (accumulated) {
-          console.log(`[callEnhancedGeminiAPIStream] [ACCUMULATED_TEXT] Fallback parsed accumulated stream directly. Chars: ${accumulated.length}`);
-          return { success: true, content: accumulated, modelUsed: model };
-        }
+      console.log(`[callEnhancedGeminiAPIStream] [STREAM_COMPLETE] model=${model} finished streaming. Chunks: ${chunkCount}, Total chars: ${accumulated.length}, finishReason=${streamFinishReason || 'none'}`);
+      if (streamFinishReason && streamFinishReason !== 'STOP') {
+        console.warn(`[callEnhancedGeminiAPIStream] [INCOMPLETE] model=${model} ended with finishReason=${streamFinishReason}`);
       }
+
+      if (accumulated) {
+        return { success: true, content: accumulated, modelUsed: model };
+      }
+      console.warn(`[callEnhancedGeminiAPIStream] [EMPTY] model=${model} stream returned no text. Trying next model.`);
     } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
       const duration = Date.now() - start;
       if (err?.name === 'AbortError') {
         console.warn(`[callEnhancedGeminiAPIStream] [TIMEOUT] model=${model} hung for ${duration}ms — skipping.`);
@@ -2993,6 +3086,186 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
 // ─────────────────────────────────────────────────────────────────────────────
 // STREAMING HANDLER (with thinking interceptor)
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// TUTOR ENGINE — persistence, director call, finalize
+// ─────────────────────────────────────────────────────────────────────────────
+async function loadTutorStateRow(userId: string, sessionId: string): Promise<TutorState | null> {
+  try {
+    const { data, error } = await supabase
+      .from('chat_tutor_states')
+      .select('state')
+      .eq('session_id', sessionId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) {
+      if (error.code !== 'PGRST116' && error.code !== '42P01') {
+        console.warn('[TutorEngine] load state failed:', error.message);
+      }
+      return null;
+    }
+    return data?.state ? normalizeTutorState(data.state) : null;
+  } catch (e) {
+    console.warn('[TutorEngine] load state exception:', String(e));
+    return null;
+  }
+}
+
+async function saveTutorStateRow(userId: string, sessionId: string, state: TutorState): Promise<void> {
+  try {
+    const { error } = await supabase.from('chat_tutor_states').upsert({
+      session_id: sessionId,
+      user_id: userId,
+      state,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'session_id' });
+    if (error) console.warn('[TutorEngine] save state failed:', error.message);
+  } catch (e) {
+    console.warn('[TutorEngine] save state exception:', String(e));
+  }
+}
+
+async function loadTutorProfileRow(userId: string): Promise<TutorProfile> {
+  try {
+    const { data, error } = await supabase
+      .from('tutor_learner_profiles')
+      .select('profile')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) return emptyTutorProfile();
+    return normalizeTutorProfile(data?.profile);
+  } catch {
+    return emptyTutorProfile();
+  }
+}
+
+async function saveTutorProfileRow(userId: string, profile: TutorProfile): Promise<void> {
+  try {
+    const { error } = await supabase.from('tutor_learner_profiles').upsert({
+      user_id: userId,
+      profile,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'user_id' });
+    if (error) console.warn('[TutorEngine] save profile failed:', error.message);
+  } catch (e) {
+    console.warn('[TutorEngine] save profile exception:', String(e));
+  }
+}
+
+async function loadTutorDocuments(documentIds: string[], userId: string): Promise<TutorDocument[]> {
+  if (!documentIds.length) return [];
+  try {
+    const { data, error } = await supabase
+      .from('documents')
+      .select('id, title, file_name, content_extracted')
+      .eq('user_id', userId)
+      .in('id', documentIds);
+    if (error || !Array.isArray(data)) return [];
+    return data
+      .filter((d: any) => d.content_extracted && String(d.content_extracted).trim())
+      .map((d: any) => ({
+        id: d.id,
+        title: d.title || d.file_name || 'Document',
+        content: String(d.content_extracted),
+      }));
+  } catch (e) {
+    console.warn('[TutorEngine] load documents failed:', String(e));
+    return [];
+  }
+}
+
+async function callTutorDirector(systemInstruction: string, userPrompt: string): Promise<string | null> {
+  try {
+    const chain = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+    const call = callEnhancedGeminiAPI(
+      [{ role: 'user', parts: [{ text: userPrompt }] }],
+      geminiApiKey || '',
+      {
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        temperature: 0.2,
+        maxOutputTokens: 4096,
+      },
+      chain,
+    );
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 25_000));
+    const result: any = await Promise.race([call, timeout]);
+    if (!result?.success || !result.content) {
+      console.warn('[TutorEngine] director model unavailable, using fallback policy', result?.error || 'timeout');
+      return null;
+    }
+    return result.content;
+  } catch (e) {
+    console.warn('[TutorEngine] director call exception:', String(e));
+    return null;
+  }
+}
+
+async function planTutorTurnForRequest(params: {
+  userId: string; sessionId: string; message: string;
+  documentIds: string[]; noteIds: string[];
+  recentMessages: Array<{ role: string; content: string }>;
+  queryType: string; isAwaitingConfirmation: boolean;
+}): Promise<{ turn: TutorTurnResult; documents: TutorDocument[] } | null> {
+  try {
+    const existing = await loadTutorStateRow(params.userId, params.sessionId);
+    const active = shouldActivateTutor({
+      state: existing,
+      message: params.message,
+      hasAttachments: params.documentIds.length > 0 || params.noteIds.length > 0,
+      queryType: params.queryType,
+      isAwaitingConfirmation: params.isAwaitingConfirmation,
+    });
+    if (!active) return null;
+    const [documents, profile] = await Promise.all([
+      loadTutorDocuments(params.documentIds, params.userId),
+      loadTutorProfileRow(params.userId),
+    ]);
+    const turn = await runTutorTurn({
+      state: existing,
+      profile,
+      recentMessages: params.recentMessages,
+      userMessage: params.message,
+      documents,
+      documentIds: params.documentIds,
+      director: callTutorDirector,
+    });
+    return { turn, documents };
+  } catch (e) {
+    console.warn('[TutorEngine] plan failed:', String(e));
+    return null;
+  }
+}
+
+async function finalizeTutorTurn(params: { userId: string; sessionId: string; turn: TutorTurnResult; replyText: string; }): Promise<void> {
+  try {
+    const fin = finalizeTutorStateAfterReply(params.turn.state, params.replyText, params.turn.decision);
+    const newProfile = updateTutorProfile(params.turn.profile, fin.state);
+    await Promise.all([
+      saveTutorStateRow(params.userId, params.sessionId, fin.state),
+      saveTutorProfileRow(params.userId, newProfile),
+    ]);
+    console.log('[TutorEngine] finalize', {
+      sessionId: params.sessionId,
+      director: params.turn.director,
+      move: fin.state.lastMove,
+      turnCount: fin.state.turnCount,
+      taught: fin.state.concepts.filter(c => c.status === 'taught' || c.status === 'mastered').map(c => c.name),
+      pending: fin.state.pendingQuestion?.concept ?? null,
+      violations: fin.violations,
+    });
+    if (fin.violations.length > 0) {
+      logSystemError(supabase, {
+        severity: 'warning', source: 'gemini-chat', component: 'tutor-engine',
+        error_code: 'TUTOR_REPLY_VIOLATION',
+        message: `Tutor reply checks flagged: ${fin.violations.join(', ')}`,
+        details: { violations: fin.violations, move: fin.state.lastMove, turnCount: fin.state.turnCount },
+        user_id: params.userId,
+      });
+    }
+  } catch (e) {
+    console.warn('[TutorEngine] finalize failed:', String(e));
+  }
+}
+
 async function handleStreamingResponse(
   userId: string, sessionId: string, message: string,
   allDocumentIds: string[], attachedNoteIds: string[],
@@ -3126,8 +3399,43 @@ async function handleStreamingResponse(
         agenticCore.getEpisodicMemory(userId, message)
       ]);
 
+      // ── TUTOR ENGINE: observe -> diagnose -> plan -> retrieve evidence ──
+      let tutorTurn: TutorTurnResult | null = null;
+      let tutorDocuments: TutorDocument[] = [];
+      try {
+        const tutorPlan = await planTutorTurnForRequest({
+          userId, sessionId, message,
+          documentIds: allDocumentIds,
+          noteIds: attachedNoteIds,
+          recentMessages: (conversationHistory || []).slice(-12).map((m: any) => ({ role: m.role, content: m.content || '' })),
+          queryType: classifyUserQuery(message),
+          isAwaitingConfirmation: isAwaitingConfirmationReply(workingMemory.recentMessages || []),
+        });
+        if (tutorPlan) {
+          tutorTurn = tutorPlan.turn;
+          tutorDocuments = tutorPlan.documents;
+          recordThinkingStep('reasoning', 'Tutor plan', `Move: ${tutorTurn.decision.move}. Target: ${tutorTurn.decision.targetConcept || 'general'}.`, 'completed', {
+            move: tutorTurn.decision.move,
+            targetConcept: tutorTurn.decision.targetConcept,
+            phase: tutorTurn.state.phase,
+            director: tutorTurn.director,
+          });
+        }
+      } catch (tutorErr) {
+        console.warn('[TutorEngine] planning skipped:', String(tutorErr));
+      }
+
       let attachedContext = '';
-      if (allDocumentIds.length > 0 || attachedNoteIds.length > 0) {
+      if (tutorTurn && !tutorTurn.decision.fullDocumentNeeded) {
+        // Retrieval-first: send the document outline, not the whole 200k+ char file.
+        if (attachedNoteIds.length > 0) {
+          attachedContext = await buildAttachedContext([], attachedNoteIds, userId);
+        }
+        const compactDocs = buildCompactDocumentReference(tutorDocuments);
+        if (compactDocs) {
+          attachedContext = `REFERENCE OUTLINE (full source pages are retrieved per turn in the TUTOR DIRECTOR BRIEF below):\n${compactDocs}\n\n${attachedContext}`;
+        }
+      } else if (allDocumentIds.length > 0 || attachedNoteIds.length > 0) {
         attachedContext = await buildAttachedContext(allDocumentIds, attachedNoteIds, userId);
       }
       if (courseMaterialsContext) attachedContext = `${courseMaterialsContext}\n\n${attachedContext}`;
@@ -3184,6 +3492,11 @@ async function handleStreamingResponse(
           })
         }]
       };
+
+      if (tutorTurn) {
+        const baseToolText = toolInstruction.parts?.[0]?.text || '';
+        toolInstruction.parts = [{ text: `${baseToolText}\n\n${tutorTurn.brief}` }];
+      }
 
       // Variables that will be set by either path
       let executedActions: any[] = [];
@@ -3830,6 +4143,11 @@ You can use Mermaid diagrams (\`\`\`mermaid — use \`flowchart TD\`, NOT \`grap
           }]
         };
 
+        if (tutorTurn) {
+          const basePhase2Text = phase2SystemInstruction.parts?.[0]?.text || '';
+          phase2SystemInstruction.parts = [{ text: `${basePhase2Text}\n\n${tutorTurn.brief}` }];
+        }
+
         const preferred = getPreferredModel(userId, userContext);
 
         // ---- Phase 2 streaming ----
@@ -3982,6 +4300,10 @@ You can use Mermaid diagrams (\`\`\`mermaid — use \`flowchart TD\`, NOT \`grap
         conversationContext: awaitingConfirmation ? { awaitingConfirmation: true, pendingActions: buildPendingActionsForContext(executedActions) } : null,
         thinkingSteps: thinkingSteps
       });
+
+      if (tutorTurn) {
+        await finalizeTutorTurn({ userId, sessionId, turn: tutorTurn, replyText: finalTextSanitized });
+      }
 
       if (generatedText) await updateSessionTokenCount(sessionId, userId, generatedText, 'add').catch(console.error);
 
@@ -4351,8 +4673,32 @@ serve(async (req) => {
       agenticCore.getEpisodicMemory(userId, message)
     ]);
 
+    let tutorTurnNS: TutorTurnResult | null = null;
+    try {
+      const tutorPlanNS = await planTutorTurnForRequest({
+        userId, sessionId, message,
+        documentIds: allDocumentIds,
+        noteIds: attachedNoteIds,
+        recentMessages: (conversationHistory || []).slice(-12).map((m: any) => ({ role: m.role, content: m.content || '' })),
+        queryType: classifyUserQuery(message),
+        isAwaitingConfirmation: isAwaitingConfirmationReply(workingMemory.recentMessages || []),
+      });
+      if (tutorPlanNS) tutorTurnNS = tutorPlanNS.turn;
+    } catch (tutorErr) {
+      console.warn('[TutorEngine] non-streaming planning skipped:', String(tutorErr));
+    }
+
     attachedContext = '';
-    if (allDocumentIds.length > 0 || attachedNoteIds.length > 0) {
+    if (tutorTurnNS && !tutorTurnNS.decision.fullDocumentNeeded) {
+      if (attachedNoteIds.length > 0) {
+        attachedContext = await buildAttachedContext([], attachedNoteIds, userId);
+      }
+      const tutorDocsNS = tutorTurnNS.state.documentIds;
+      const compactDocsNS = buildCompactDocumentReference(await loadTutorDocuments(tutorDocsNS, userId));
+      if (compactDocsNS) {
+        attachedContext = `REFERENCE OUTLINE (full source pages are retrieved per turn in the TUTOR DIRECTOR BRIEF below):\n${compactDocsNS}\n\n${attachedContext}`;
+      }
+    } else if (allDocumentIds.length > 0 || attachedNoteIds.length > 0) {
       attachedContext = await buildAttachedContext(allDocumentIds, attachedNoteIds, userId);
     }
     if (courseMaterialsContext) attachedContext = `${courseMaterialsContext}\n\n${attachedContext}`;
@@ -4376,6 +4722,10 @@ serve(async (req) => {
       systemPrompt = `${systemPromptOverride}\n\n${systemPrompt}`;
     }
     const conversationData = await buildEnhancedGeminiConversation(userId, sessionId, message, [], attachedContext, systemPrompt);
+    if (tutorTurnNS) {
+      const baseTutorText = conversationData.systemInstruction?.parts?.[0]?.text || '';
+      conversationData.systemInstruction = { parts: [{ text: `${baseTutorText}\n\n${tutorTurnNS.brief}` }] };
+    }
 
     if (aiMessageIdToUpdate) {
       await supabase.from('chat_messages').update({ is_error: false })
@@ -4386,7 +4736,7 @@ serve(async (req) => {
 
     const finalResponse = await callEnhancedGeminiAPI(conversationData.contents, geminiApiKey, {
       systemInstruction: conversationData.systemInstruction,
-      temperature: 0.7, topK: 40, topP: 0.95, maxOutputTokens: 8192
+      temperature: 0.7, topK: 40, topP: 0.95, maxOutputTokens: 16384
     }, aiModelConfig.modelChain, preferred);
 
     flowLog('nonstreaming', 'Phase-1 model call finished.', {
@@ -4474,7 +4824,7 @@ CRITICAL: Respond strictly in direct, conversational natural language (Markdown)
 
         const phase2Response = await callEnhancedGeminiAPI(
           finalContents, geminiApiKey,
-          { systemInstruction: phase2SystemInstruction, temperature: 0.7, topK: 40, topP: 0.95, maxOutputTokens: 8124},
+          { systemInstruction: phase2SystemInstruction, temperature: 0.7, topK: 40, topP: 0.95, maxOutputTokens: 16384},
           aiModelConfig.modelChain,
           preferred
         );
@@ -4596,6 +4946,9 @@ CRITICAL: Respond strictly in direct, conversational natural language (Markdown)
       if (savedAiMessage) { aiMessageId = savedAiMessage.id; aiMessageTimestamp = savedAiMessage.timestamp; }
     }
 
+    if (tutorTurnNS) {
+      await finalizeTutorTurn({ userId, sessionId, turn: tutorTurnNS, replyText: generatedText });
+    }
     if (generatedText) await updateSessionTokenCount(sessionId, userId, generatedText, 'add').catch(console.error);
     await updateSessionLastMessage(sessionId, conversationData.contextInfo?.conversationSummary || null, aiGeneratedTitle);
 
