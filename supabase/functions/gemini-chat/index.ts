@@ -3055,7 +3055,7 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
   };
 
   const contents = opts.conversationContents;
-  const MAX_TOOL_TURNS = 3;
+  const MAX_TOOL_TURNS = 5;
   const openAiTools = toOpenAIDeclarations();
   const allCalls: Array<{ name: string; args: any }> = [];
   const executedActions: any[] = [];
@@ -3270,11 +3270,13 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
     }
 
     if (legacyBatch.length > 0) {
+      let batchLabel = '';
       const batchStepId = opts.onThinkingStep('action', 'Working on your request', '', 'in-progress');
       const execResults = await executeParsedActions(
         opts.actions, opts.userId, opts.sessionId, legacyBatch,
         (action: any, index: number, total: number) => {
-          opts.onThinkingStep('action', getFriendlyActionLabel(action.type, action.params), '', 'in-progress', undefined, typeof batchStepId === 'string' ? batchStepId : undefined);
+          batchLabel = getFriendlyActionLabel(action.type, action.params);
+          opts.onThinkingStep('action', batchLabel, '', 'in-progress', undefined, typeof batchStepId === 'string' ? batchStepId : undefined);
         },
         undefined
       );
@@ -3284,7 +3286,7 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
       });
       const succ = execResults.filter((a: any) => a.success).length;
       const failCount = execResults.filter((a: any) => !a.success).length;
-      opts.onThinkingStep('action', failCount > 0 ? 'Finished with some issues' : 'Finished', failCount > 0 ? 'Some steps did not complete, but I will continue.' : '', failCount > 0 ? 'failed' : 'completed', undefined, typeof batchStepId === 'string' ? batchStepId : undefined);
+      opts.onThinkingStep('action', batchLabel || (failCount > 0 ? 'Finished with some issues' : 'Finished'), failCount > 0 ? 'Some steps did not complete, but I will continue.' : '', failCount > 0 ? 'failed' : 'completed', undefined, typeof batchStepId === 'string' ? batchStepId : undefined);
     }
 
     const needsConfirmNow = perCallResults.filter(r => r && isNeedsConfirmationAction(r));
@@ -3988,7 +3990,7 @@ Return ONLY the JSON object:`;
             executedActions = executedActions.concat(execResults);
             const succ = execResults.filter(a => a.success).length;
             const fail = execResults.filter(a => !a.success).length;
-            recordThinkingStep('action', fail > 0 ? 'Finished with some issues' : 'Finished', fail > 0 ? 'Some steps did not complete.' : '', fail > 0 ? 'failed' : 'completed', undefined, confirmStepId);
+            recordThinkingStep('action', 'Carrying out your confirmed request', fail > 0 ? 'Some steps did not complete.' : '', fail > 0 ? 'failed' : 'completed', undefined, confirmStepId);
             reasoningTrace.push(...execResults.map((r: any) => `${r.type} → ${r.success ? 'SUCCESS' : 'FAILED'}${r.error ? ` (${r.error})` : ''}`));
             reasoningTrace = reasoningTrace.slice(-10);
             const stillHeld = execResults.filter(isNeedsConfirmationAction);
@@ -4206,17 +4208,19 @@ Return ONLY the JSON object:`;
           if (step.actions && step.actions.length > 0) {
             const filteredActions = step.actions.filter(action => SUPPORTED_ACTION_TYPES.includes(action.type));
             if (filteredActions.length > 0) {
+              let batchActionLabel = '';
               const batchActionStepId = recordThinkingStep('action', 'Working on your request', '', 'in-progress');
               const execResults = await executeParsedActions(
                 actionsService, userId, sessionId, filteredActions,
                 (action: any, index: number, total: number) => {
-                  recordThinkingStep('action', getFriendlyActionLabel(action.type, action.params), '', 'in-progress', undefined, batchActionStepId);
+                  batchActionLabel = getFriendlyActionLabel(action.type, action.params);
+                  recordThinkingStep('action', batchActionLabel, '', 'in-progress', undefined, batchActionStepId);
                 },
                 confirmationContext
               );
               executedActions = executedActions.concat(execResults);
               const batchFailed = execResults.filter((a: any) => !a.success).length;
-              recordThinkingStep('action', batchFailed > 0 ? 'Finished with some issues' : 'Finished', batchFailed > 0 ? 'Some steps did not complete, but I will continue.' : '', batchFailed > 0 ? 'failed' : 'completed', undefined, batchActionStepId);
+              recordThinkingStep('action', batchActionLabel || (batchFailed > 0 ? 'Finished with some issues' : 'Finished'), batchFailed > 0 ? 'Some steps did not complete, but I will continue.' : '', batchFailed > 0 ? 'failed' : 'completed', undefined, batchActionStepId);
               const batchNeedsConfirmation = execResults.filter(isNeedsConfirmationAction);
               if (batchNeedsConfirmation.length > 0) {
                 awaitingConfirmation = true;
@@ -4264,11 +4268,13 @@ Return ONLY the JSON object:`;
           continue;
         }
 
+        let actionLabel = '';
         const actionStepId = recordThinkingStep('action', 'Working on your request', '', 'in-progress');
         const execResults = await executeParsedActions(
           actionsService, userId, sessionId, filteredActions,
           (action: any, index: number, total: number) => {
-            recordThinkingStep('action', getFriendlyActionLabel(action.type, action.params), '', 'in-progress', undefined, actionStepId);
+            actionLabel = getFriendlyActionLabel(action.type, action.params);
+            recordThinkingStep('action', actionLabel, '', 'in-progress', undefined, actionStepId);
           },
           confirmationContext
         );
@@ -4280,7 +4286,7 @@ Return ONLY the JSON object:`;
 
         const succ = execResults.filter(a => a.success).length;
         const fail = execResults.filter(a => !a.success).length;
-        recordThinkingStep('action', fail > 0 ? 'Finished with some issues' : 'Finished', fail > 0 ? "Some steps did not complete, but I'll keep going." : '', fail > 0 ? 'failed' : 'completed', undefined, actionStepId);
+        recordThinkingStep('action', actionLabel || (fail > 0 ? 'Finished with some issues' : 'Finished'), fail > 0 ? "Some steps did not complete, but I'll keep going." : '', fail > 0 ? 'failed' : 'completed', undefined, actionStepId);
 
         reasoningTrace.push(...execResults.map((result: any) => `${result.type} → ${result.success ? 'SUCCESS' : 'FAILED'}${result.error ? ` (${result.error})` : ''}`));
         reasoningTrace = reasoningTrace.slice(-10);

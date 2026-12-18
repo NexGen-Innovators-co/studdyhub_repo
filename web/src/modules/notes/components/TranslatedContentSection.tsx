@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 import { FileText, ChevronUp } from 'lucide-react';
 import { Button } from '../../ui/components/button';
 import { CodeRenderer } from './CodeRenderer'; // Assuming CodeRenderer is exported from NoteContentArea
@@ -59,7 +59,7 @@ export const TranslatedContentSection: React.FC<TranslatedContentSectionProps> =
       <div className="prose prose-sm max-w-none text-slate-700 leading-relaxed dark:text-gray-200">
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[rehypeRaw, rehypeKatex]}
+          rehypePlugins={[rehypeRaw, SAFE_KATEX_PLUGIN]}
           components={commonMarkdownComponents}
         >
           {String(translatedContent || '')}

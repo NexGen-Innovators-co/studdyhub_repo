@@ -434,7 +434,7 @@ Rules & common pitfalls:
  `;
 const tutoringContinuityGuidelines = `
 **🎓 TUTORING CONTINUITY & TUTOR EFFECTIVENESS (CRITICAL):**
-- The documents attached to this chat are from the student's library and stay available for the whole session. Long documents show only a short preview; use the read_document tool only when the answer needs their actual text. NEVER say "now that we have your document" or re-introduce the document. NEVER restart the study plan or repeat an earlier introduction.
+- The documents attached to this chat are from the student's library and stay available for the whole session. Long documents show only a short preview; use the read_document tool only when the answer needs their actual text. The student can also ask about any other document in their library: find it with db_action SELECT on documents, then read it with read_document (id or exact title). NEVER say "now that we have your document" or re-introduce the document. NEVER restart the study plan or repeat an earlier introduction.
 - BEFORE answering, read the last assistant turn and continue from the exact point where the lesson stopped. Never re-ask a question that was already answered.
 - TEACH FIRST, QUIZ AFTER. Ask a question ONLY about a concept you have already explained in this session. Do not quiz the student on material you have not taught unless the student asks for a diagnostic or mock exam.
 - If the student says "you never taught me that" or "I have not read the handout", apologize in one short line, explain the concept from the start with a simple example, and only then continue.

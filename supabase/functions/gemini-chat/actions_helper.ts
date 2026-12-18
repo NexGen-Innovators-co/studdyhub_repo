@@ -52,7 +52,7 @@ export function getFriendlyActionLabel(actionType: string, params: any): string 
     // Native function-call tool names (snake_case)
     if (actionType === 'search_web') return `Searching the web for "${params?.query || 'topic'}"`;
     if (actionType === 'get_referral_code') return 'Checking your referral code';
-    if (actionType === 'read_document') return 'Reading the attached document';
+    if (actionType === 'read_document') return 'Reading the document';
     if (actionType === 'create_note') return 'Creating a note';
     if (actionType === 'update_note') return `Updating the note "${params?.noteTitle || 'note'}"`;
     if (actionType === 'delete_note') return `Deleting the note "${params?.noteTitle || 'note'}"`;

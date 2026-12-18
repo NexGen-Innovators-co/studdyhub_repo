@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 
 import { useTypingAnimation } from '../hooks/useTypingAnimation';
 import { MemoizedCodeBlock as CodeBlock, CodeBlockErrorBoundary } from './CodeBlock';
@@ -13,7 +13,7 @@ import { calculateTypingSpeed } from '@/modules/aiChat/utils/calculateTypyingSpe
 import remarkEmoji from 'remark-emoji';
 
 // Stable plugin arrays — defined outside components to avoid new references on re-render
-const REHYPE_PLUGINS = [rehypeRaw, rehypeKatex] as const;
+const REHYPE_PLUGINS: any = [rehypeRaw, SAFE_KATEX_PLUGIN];
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkEmoji] as const;
 
 interface MemoizedMarkdownRendererProps {

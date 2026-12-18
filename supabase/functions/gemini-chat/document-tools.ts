@@ -135,9 +135,7 @@ export async function executeReadDocumentTool(
 ): Promise<any> {
   try {
     const allowed = Array.from(new Set((allowedDocumentIds || []).filter(Boolean)));
-    if (allowed.length === 0) {
-      return { success: false, error: 'No documents are attached to this chat session.' };
-    }
+    const allowedSet = new Set(allowed);
 
     const rawDoc = String(args?.document_id || args?.documentId || args?.document || args?.title || '').trim();
     const queryText = String(args?.query || args?.question || '').trim();
@@ -146,41 +144,76 @@ export async function executeReadDocumentTool(
       ? Math.max(1, Math.floor(Number(rawPage)))
       : null;
 
-    const { data, error } = await supabase
+    // A document to read can be attached to this chat OR any other document in
+    // the user's library. Always scope every query to the user's own rows.
+    const { data: metaRows, error: metaError } = await supabase
+      .from('documents')
+      .select('id, title, file_name, updated_at')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: false })
+      .limit(300);
+    if (metaError) return { success: false, error: `Could not load documents: ${metaError.message}` };
+
+    const metas = (metaRows || []).filter((d: any) => d && d.id);
+    if (metas.length === 0) {
+      return { success: false, error: 'You have no documents in your library to read.' };
+    }
+    // Prefer documents attached to this session when two files share a name.
+    const ordered = [
+      ...metas.filter((d: any) => allowedSet.has(d.id)),
+      ...metas.filter((d: any) => !allowedSet.has(d.id)),
+    ];
+    const names = (d: any) => [String(d.title || ''), String(d.file_name || '')].filter(Boolean);
+    const hasName = (d: any, needle: string) =>
+      names(d).some((n) => n.toLowerCase() === needle);
+    const nameIncludes = (d: any, needle: string) =>
+      names(d).some((n) => {
+        const l = n.toLowerCase();
+        return l.includes(needle) || (l.length >= 3 && needle.includes(l));
+      });
+
+    let chosen: any = null;
+    if (rawDoc) {
+      const needle = rawDoc.toLowerCase();
+      chosen = ordered.find((d: any) => d.id === rawDoc)
+        || ordered.find((d: any) => hasName(d, needle))
+        || (needle.length >= 3 ? ordered.find((d: any) => nameIncludes(d, needle)) : null)
+        || null;
+    }
+    if (!chosen && !rawDoc) {
+      if (allowed.length > 0) {
+        chosen = ordered.find((d: any) => d.id === allowed[0]) || ordered[0];
+      } else if (ordered.length === 1) {
+        chosen = ordered[0];
+      }
+    }
+    if (!chosen) {
+      const list = ordered.slice(0, 20)
+        .map((d: any) => `${d.title || d.file_name || 'Document'} (id: ${d.id})`)
+        .join('; ');
+      return {
+        success: false,
+        error: rawDoc
+          ? `Document "${rawDoc}" is not in the user's library. Pick the id or title from this list: ${list}`
+          : `Which document do you want to read? Pass document_id. Documents: ${list}`,
+      };
+    }
+
+    const { data: docRow, error } = await supabase
       .from('documents')
       .select('id, title, file_name, content_extracted')
       .eq('user_id', userId)
-      .in('id', allowed);
-    if (error) return { success: false, error: `Could not load documents: ${error.message}` };
-
-    const docs: LazyDocument[] = (data || [])
-      .filter((d: any) => d && typeof d.content_extracted === 'string' && d.content_extracted.trim())
-      .map((d: any) => ({
-        id: d.id,
-        title: d.title || d.file_name || 'Document',
-        content: String(d.content_extracted),
-      }));
-    if (docs.length === 0) {
-      return { success: false, error: 'The attached documents have no extracted text to read.' };
+      .eq('id', chosen.id)
+      .maybeSingle();
+    if (error) return { success: false, error: `Could not load document: ${error.message}` };
+    if (!docRow || typeof docRow.content_extracted !== 'string' || !docRow.content_extracted.trim()) {
+      return { success: false, error: `Document "${chosen.title || chosen.file_name || chosen.id}" has no extracted text to read.` };
     }
-
-    let doc: LazyDocument | undefined;
-    if (rawDoc) {
-      doc = docs.find((d) => d.id === rawDoc);
-      if (!doc) {
-        const needle = rawDoc.toLowerCase();
-        doc = docs.find((d) => d.title.toLowerCase() === needle)
-          || docs.find((d) => d.title.toLowerCase().includes(needle) || needle.includes(d.title.toLowerCase()));
-      }
-    }
-    if (!doc && !rawDoc && docs.length === 1) doc = docs[0];
-    if (!doc) {
-      const list = docs.map((d) => `${d.title} (id: ${d.id})`).join('; ');
-      return {
-        success: false,
-        error: `Document "${rawDoc || '(missing)'}" is not attached to this chat. Attached documents: ${list}`,
-      };
-    }
+    const doc: LazyDocument = {
+      id: docRow.id,
+      title: docRow.title || docRow.file_name || 'Document',
+      content: String(docRow.content_extracted),
+    };
 
     const pages = pageList(doc.content);
     const pageCount = countDocumentPages(doc.content);

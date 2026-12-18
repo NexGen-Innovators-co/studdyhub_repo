@@ -1,9 +1,9 @@
 // src/components/ui/MarkdownRenderer.tsx
-import React from 'react';
+import React, { memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 
@@ -13,17 +13,11 @@ interface MarkdownRendererProps {
   maxHeight?: string;
 }
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ 
-  content, 
-  className = "",
-  maxHeight 
-}) => {
-  return (
-    <div className={`markdown-content ${className}`} style={{ maxHeight }}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        components={{
+// Stable plugin arrays so ReactMarkdown does not re-parse on every render.
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS: any = [SAFE_KATEX_PLUGIN];
+
+const MD_COMPONENTS: any = {
           code({ node, inline, className, children, ...props }: any) {
             const match = /language-(\w+)/.exec(className || '');
             const language = match ? match[1] : '';
@@ -88,10 +82,25 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
               {children}
             </td>
           ),
-        }}
+};
+
+const MarkdownRendererComponent: React.FC<MarkdownRendererProps> = ({ 
+  content, 
+  className = "", 
+  maxHeight 
+}) => {
+  return (
+    <div className={`markdown-content ${className}`} style={{ maxHeight }}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={MD_COMPONENTS}
       >
         {content}
       </ReactMarkdown>
     </div>
   );
 };
+
+export const MarkdownRenderer = memo(MarkdownRendererComponent);
+MarkdownRenderer.displayName = 'MarkdownRenderer';

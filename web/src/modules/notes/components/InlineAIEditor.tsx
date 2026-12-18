@@ -8,7 +8,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 import { CodeRenderer } from './CodeRenderer';
 import {
   Chart as ChartJS,
@@ -687,7 +687,7 @@ export const InlineAIEditor: React.FC<InlineAIEditorProps> = ({
                 ) : (
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm, remarkMath]}
-                    rehypePlugins={[rehypeRaw, rehypeKatex]}
+                    rehypePlugins={[rehypeRaw, SAFE_KATEX_PLUGIN]}
                     components={{
                       code: CodeRenderer,
                       p: ({ children }) => (

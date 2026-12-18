@@ -12,13 +12,13 @@ export const TOOL_SCHEMAS = [
   {
     name: "read_document",
     description:
-      "Read the real text of a document attached to this chat session. Long attached documents show only a short preview in the conversation, so call this tool only when the answer needs the document's actual wording, facts, steps, definitions or examples. Pass the document id and either a query (what you need from the document) or a page number. You may call it several times for different parts. Do not call it for small talk or questions that do not need the document. Never claim to have read a part you did not read.",
+      "Read the real text of any document in the user's library (documents attached to this chat, or other documents the user owns). Long documents show only a short preview in the conversation, so call this tool when the answer needs the document's actual wording, facts, steps, definitions or examples. Pass the document id (from the attached section or from a documents lookup) or the exact file title/name, and either a query (what you need from the document) or a page number. You may call it several times for different parts. If a document is not attached to this chat, first find its id or title with db_action SELECT on documents when needed. Do not call it for small talk. Never claim to have read a part you did not read.",
     parameters: {
       type: "object",
       properties: {
         document_id: {
           type: "string",
-          description: "The id of an attached document (shown as 'Document id: ...' in the attached documents section)",
+          description: "The id of the document, or its exact title/file name. Works for attached documents and any other document the user owns.",
         },
         query: {
           type: "string",

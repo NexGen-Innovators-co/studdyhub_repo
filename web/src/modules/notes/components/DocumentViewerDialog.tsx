@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 
 interface DocumentViewerDialogProps {
   isOpen: boolean;
@@ -56,7 +56,7 @@ export const DocumentViewerDialog: React.FC<DocumentViewerDialogProps> = ({
           <div className="mt-4 p-4 border border-slate-200 rounded-md bg-white w-full max-h-[40vh] overflow-y-auto">
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
-              rehypePlugins={[rehypeRaw, rehypeKatex]}
+              rehypePlugins={[rehypeRaw, SAFE_KATEX_PLUGIN]}
             // className="prose prose-sm max-w-none text-slate-700 leading-relaxed" // className is not a valid prop for ReactMarkdown
             >
               {content}
@@ -70,7 +70,7 @@ export const DocumentViewerDialog: React.FC<DocumentViewerDialogProps> = ({
         <div className="prose prose-sm max-w-none text-slate-700 leading-relaxed overflow-y-auto max-h-[70vh] p-4 bg-slate-50 rounded-md">
           <ReactMarkdown
             remarkPlugins={[remarkGfm, remarkMath]}
-            rehypePlugins={[rehypeRaw, rehypeKatex]}
+            rehypePlugins={[rehypeRaw, SAFE_KATEX_PLUGIN]}
           //className="prose prose-sm max-w-none text-slate-700 leading-relaxed"
           >
             {content}

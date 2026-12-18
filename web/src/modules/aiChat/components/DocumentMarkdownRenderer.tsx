@@ -3,9 +3,12 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
-import rehypeKatex from 'rehype-katex';
+import { SAFE_KATEX_PLUGIN } from '@/lib/rehypeKatexSafe';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS: any = [rehypeRaw, SAFE_KATEX_PLUGIN];
 
 interface DocumentMarkdownRendererProps {
   content?: string | null;
@@ -46,8 +49,8 @@ const DocumentMarkdownRenderer: React.FC<DocumentMarkdownRendererProps> = ({ con
     <div className={`w-full h-full overflow-auto p-4 ${className || ''}`}>
       <div className="prose prose-sm dark:prose-invert max-w-full">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[rehypeRaw, rehypeKatex]}
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
           components={{
             code: CodeBlock,
             a: ({ href, children }) => (
