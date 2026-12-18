@@ -32,14 +32,14 @@ export const TOOL_SCHEMAS = [
   {
     name: "db_action",
     description:
-      "Create, update, delete, or query the user's own stored data (notes, documents, flashcards, quizzes, schedule items, learning goals, class recordings, podcasts, AI memory). Use for ANY request to save, remember, store, schedule, edit, remove, find, list, or retrieve the user's own content — including searching their documents ('search my documents', 'find that file'). Table names may be given as logical entities (note, document, flashcard, quiz, schedule, goal, memory) or real table names (notes, documents, flashcards, quizzes, schedule_items, user_learning_goals, ai_user_memory). UPDATE requires filters; DELETE requires filters; never guess an id — first SELECT by title/name to resolve it.",
+      "Create, update, delete, or query the user's own stored data (notes, documents, flashcards, quizzes, schedule items, learning goals, class recordings, podcasts, AI memory, chat sessions, chat messages). Use for ANY request to save, remember, store, schedule, edit, remove, find, list, or retrieve the user's own content — including searching their documents ('search my documents', 'find that file') and their chat history ('did we talk about X before', 'any chat session on OR', 'past conversations'). IMPORTANT: a 'chat session' / 'conversation' / 'chat history' means chat_sessions or chat_messages — NOT schedule_items. A 'study session', class, exam or calendar item means schedule_items. Table names may be given as logical entities (note, document, flashcard, quiz, schedule, goal, memory, chat_session, chat_message) or real table names (notes, documents, flashcards, quizzes, schedule_items, user_learning_goals, ai_user_memory, chat_sessions, chat_messages). UPDATE requires filters; DELETE requires filters; never guess an id — first SELECT by title/name to resolve it.",
     parameters: {
       type: "object",
       properties: {
         table: {
           type: "string",
           description:
-            "Logical entity or real table name: note(s), document(s), flashcard(s), quiz(zes), schedule/schedule_item/calendar_event, goal/user_learning_goal, recording/class_recording, podcast/ai_podcast, user_memory. Do NOT use information_schema.* or pg_catalog.*.",
+            "Logical entity or real table name: note(s), document(s), flashcard(s), quiz(zes), schedule/schedule_item/calendar_event (calendar items only), chat_session/conversation/chat_history → chat_sessions (past chats with the AI), chat_message → chat_messages, goal/user_learning_goal, recording/class_recording, podcast/ai_podcast, user_memory. Do NOT use information_schema.* or pg_catalog.*.",
         },
         operation: {
           type: "string",
@@ -53,7 +53,7 @@ export const TOOL_SCHEMAS = [
         filters: {
           type: "object",
           description:
-            "WHERE-clause-like column filters for UPDATE/DELETE/SELECT. Values support PostgREST operators as nested objects, e.g. { \"created_at\": { \"gte\": \"2026-01-01\" } } — operators: gte, lte, gt, lt, in, contains, ilike, neq ($ or _ prefixes also accepted). Special placeholder strings date.today_start / date.today_end resolve to today's UTC boundaries. Keys select/order/limit/offset/columns are ignored here.",
+            "WHERE-clause-like column filters for UPDATE/DELETE/SELECT. Values support PostgREST operators as nested objects, e.g. { \"created_at\": { \"gte\": \"2026-01-01\" } } — operators: gte, lte, gt, lt, in, contains, ilike, neq ($ or _ prefixes also accepted). For OR/AND groups use { \"or\": [ { \"subject\": { \"ilike\": \"%math%\" } }, { \"title\": { \"ilike\": \"%math%\" } } ] } or { \"and\": [ ... ] }. Special placeholder strings date.today_start / date.today_end resolve to today's UTC boundaries. Keys select/order/limit/offset/columns are ignored here.",
         },
         order: {
           type: "string",

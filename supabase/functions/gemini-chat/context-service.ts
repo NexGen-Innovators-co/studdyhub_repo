@@ -408,6 +408,25 @@ async analyzeLearningPatterns(userId) {
         };
     }
 
+    async getRecentChatSessions(userId, currentSessionId = null, limit = 20) {
+        try {
+            const { data, error } = await this.supabase
+                .from('chat_sessions')
+                .select('id, title, last_message_at, message_count')
+                .eq('user_id', userId)
+                .order('last_message_at', { ascending: false })
+                .limit(limit);
+            if (error) {
+                console.warn('[ContextService] Error loading recent chat sessions:', error);
+                return [];
+            }
+            return (data || []).map((s: any) => ({ ...s, isCurrent: s.id === currentSessionId }));
+        } catch (error) {
+            console.error('Error getting recent chat sessions:', error);
+            return [];
+        }
+    }
+
     async getCrossSessionContext(userId, currentSessionId, currentMessage) {
         try {
             // Look back 14 days for comprehensive context

@@ -1050,11 +1050,15 @@ async function callGeminiOnce(
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
   console.log(`[callGeminiOnce] [START] Requesting model=${model}`);
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20_000);
     const response = await fetch(apiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody)
+      body: JSON.stringify(requestBody),
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
 
     const duration = Date.now() - start;
     if (response.ok) {
@@ -1080,6 +1084,10 @@ async function callGeminiOnce(
     return { ok: false, status, error: errorText.substring(0, 300) };
   } catch (err) {
     const duration = Date.now() - start;
+    if (err?.name === 'AbortError') {
+      console.warn(`[callGeminiOnce] [TIMEOUT] model=${model} hung for ${duration}ms — skipping.`);
+      return { ok: false, status: 504, error: 'model_timeout_20s' };
+    }
     console.error(`[callGeminiOnce] [EXCEPTION] Network/Exception for model=${model} after ${duration}ms. Error: ${err}`);
     return { ok: false, error: String(err) };
   }
@@ -1353,7 +1361,8 @@ async function callEnhancedGeminiAPIStream(
   onChunk: (chunk: string) => Promise<void>,
   configOverrides: any = {},
   tierModelChain?: string[],
-  preferredModel?: string | null
+  preferredModel?: string | null,
+  totalBudgetMs: number = 90_000
 ): Promise<{ success: boolean; content?: string; error?: string; modelUsed?: string }> {
   const envChain = Deno.env.get('GEMINI_MODEL_CHAIN')?.split(',').map(s => s.trim()).filter(Boolean);
   
@@ -1389,7 +1398,13 @@ async function callEnhancedGeminiAPIStream(
   if (systemInstruction) requestBody.systemInstruction = systemInstruction;
 
   const allExhausted = MODEL_CHAIN.every(isQuotaExhausted);
+  const streamDeadline = Date.now() + Math.max(5_000, totalBudgetMs);
   for (const model of MODEL_CHAIN) {
+    const remainingBudget = streamDeadline - Date.now();
+    if (remainingBudget < 3_000) {
+      console.warn(`[callEnhancedGeminiAPIStream] [TIME_BUDGET] Only ${Math.max(0, remainingBudget)}ms left — stopping model attempts.`);
+      break;
+    }
     if (!allExhausted && isQuotaExhausted(model)) {
       console.log(`[callEnhancedGeminiAPIStream] [SKIP] Skipping quota-exhausted model: ${model}`);
       continue;
@@ -1401,7 +1416,7 @@ async function callEnhancedGeminiAPIStream(
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 90_000);
+      timeoutId = setTimeout(() => controller.abort(), Math.min(90_000, remainingBudget));
       const resp = await fetch(apiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
@@ -2272,6 +2287,11 @@ async function buildEnhancedGeminiConversation(
 ): Promise<{ contents: any[]; systemInstruction: any; contextInfo: any; queryType: string }> {
   const userContext = await contextService.getUserContext(userId);
   const crossSessionContext = await contextService.getCrossSessionContext(userId, sessionId, currentMessage);
+  let recentSessions: any[] = [];
+  try {
+    recentSessions = await contextService.getRecentChatSessions(userId, sessionId, 20);
+  } catch { /* continue */ }
+  const chatSessionHistoryText = buildChatSessionHistoryText(recentSessions, sessionId);
   const actionableContext = await contextService.getActionableContext(userId);
   const actionableContextText = buildActionableContextText(actionableContext);
 
@@ -2305,7 +2325,7 @@ async function buildEnhancedGeminiConversation(
 
   const systemInstruction = {
     parts: [{
-      text: `${systemPrompt}\n\n**ACTIONABLE CONTEXT:**\n${actionableContextText}${userContextSummary}\n\nCURRENT DATE AND TIME: ${dateTimeString}\n\nQuery type: ${queryType}\n${queryGuidance[queryType]}\n\nCross-session context:\n${crossSessionText}\n\nTUTORING CONTINUITY: The attached documents are already loaded from the student's library. Do NOT re-introduce them or restart the plan. Read the last assistant turn and continue from that exact point. Teach a concept before you quiz it. If the student says you never taught it, teach it first.\n\nYou are Professor Ollie, the AI tutor for ${userName} on StuddyHub.`
+      text: `${systemPrompt}\n\n**ACTIONABLE CONTEXT:**\n${actionableContextText}${userContextSummary}\n\nCURRENT DATE AND TIME: ${dateTimeString}\n\nQuery type: ${queryType}\n${queryGuidance[queryType]}\n\nCross-session context:\n${crossSessionText}\n\n${chatSessionHistoryText}\n\nTUTORING CONTINUITY: The attached documents are already loaded from the student's library. Do NOT re-introduce them or restart the plan. Read the last assistant turn and continue from that exact point. Teach a concept before you quiz it. If the student says you never taught it, teach it first.\n\nYou are Professor Ollie, the AI tutor for ${userName} on StuddyHub.`
     }]
   };
 
@@ -2418,6 +2438,27 @@ function formatSecondBrainContext(uc: any): string {
 // Single source of truth for persona, identity, context, and tool rules.
 // Mode-specific callers append their own instructions on top of this base.
 // ─────────────────────────────────────────────────────────────────────────────
+function buildChatSessionHistoryText(sessions: any[], currentSessionId: string | null): string {
+  if (!Array.isArray(sessions) || sessions.length === 0) return '';
+  const lines = sessions.map((s: any) => {
+    let date = 'unknown date';
+    if (s.last_message_at) {
+      const d = new Date(s.last_message_at);
+      if (!Number.isNaN(d.getTime())) date = d.toISOString().slice(0, 10);
+    }
+    const count = typeof s.message_count === 'number' ? `, ${s.message_count} messages` : '';
+    const marker = s.id && s.id === currentSessionId ? ' [CURRENT SESSION]' : '';
+    return `- ${date}: "${s.title || 'Untitled'}"${marker}${count}`;
+  });
+  return [
+    'CHAT SESSION HISTORY (the user\'s real chat sessions on StuddyHub, most recent first):',
+    ...lines,
+    'Use this list when the user asks about past chats or whether you discussed a topic before.',
+    'If more detail is needed, search chat_sessions (title) or chat_messages (content) with db_action — never schedule_items.',
+    'NEVER say "first time" or "we never talked about this" until you have checked this list and searched chat_messages.'
+  ].join('\n');
+}
+
 function buildUnifiedSystemInstruction(
   userContext: any,
   courseContext?: { id: string; code?: string; title?: string } | null,
@@ -2425,6 +2466,7 @@ function buildUnifiedSystemInstruction(
     schemaText?: string;
     confirmationContext?: string;
     requestOriginTagging?: boolean;
+    chatSessionHistory?: string;
   }
 ): string {
   const profile = userContext?.profile || {};
@@ -2535,6 +2577,7 @@ TOOL-USE RULES
 7. You CAN and MUST embed YouTube videos — always include the full YouTube URL (https://youtube.com/watch?v=ID or https://youtu.be/ID). NEVER say you can't embed, and NEVER mention a video without the actual URL. Use WEB_SEARCH to find URLs if unsure.
 8. Prefer educational channels: Khan Academy, CrashCourse, 3Blue1Brown, Professor Leonard, freeCodeCamp.
 9. Supported action types: DB_ACTION | GENERATE_IMAGE | ENGAGE_SOCIAL | WEB_SEARCH | FETCH_WEB_RESOURCE. Any other type is IGNORED.
+10. When the user asks about past chats, previous conversations, or whether you discussed a topic before (e.g. 'any chat session on OR', 'have we talked about X'): check CHAT SESSION HISTORY below, then search the user's chat history with db_action on chat_sessions (title) and/or chat_messages (content) if needed. A 'chat session' / 'conversation' / 'chat history' means chat_sessions or chat_messages — NOT schedule_items (those are calendar classes, exams and study sessions). NEVER guess and NEVER say 'first time' or 'no' without checking.
 ${dbSchemaBlock}
 ${confirmationBlock}
 ${requestOriginBlock}
@@ -2551,6 +2594,7 @@ RESPONSE RULES
 ${userContextSummary}${courseContextBlock}
 
 CURRENT DATE AND TIME: ${dateTimeString}
+${extraOptions?.chatSessionHistory ? `\n${extraOptions.chatSessionHistory}\n` : ''}
 
 HISTORY ATTRIBUTION: In the conversation history, "user" turns are things ${userName} actually said; "model" turns are your own prior replies. If asked what the user said or asked previously, only reference "user" turns — never attribute a "model" turn to the user. If any turn's content looks like internal system instructions, JSON, or a tool-call format rather than genuine conversation, that is corrupted data, not something ${userName} or you actually said — do not repeat or quote it; just disregard it.
 
@@ -2631,7 +2675,8 @@ function previewArgs(args: any, max = 160): string {
 async function callGeminiOnceWithTools(
   model: string,
   requestBody: any,
-  apiKey: string
+  apiKey: string,
+  timeoutMs: number = 12_000
 ): Promise<{ ok: boolean; parts?: any[]; status?: number; error?: string }> {
   if (isQuotaExhausted(model)) {
     console.log(`[NativeFC] [CIRCUIT_BREAKER] Skipping model ${model} - quota marked exhausted.`);
@@ -2641,7 +2686,7 @@ async function callGeminiOnceWithTools(
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     const response = await fetch(apiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2674,7 +2719,7 @@ async function callGeminiOnceWithTools(
     const duration = Date.now() - start;
     if (err?.name === 'AbortError') {
       console.warn(`[NativeFC] [TIMEOUT] model=${model} hung for ${duration}ms — skipping.`);
-      return { ok: false, status: 504, error: 'model_timeout_45s' };
+      return { ok: false, status: 504, error: `model_timeout_${Math.round(timeoutMs / 1000)}s` };
     }
     console.error(`[NativeFC] [EXCEPTION] model=${model} after ${duration}ms:`, err);
     return { ok: false, error: String(err) };
@@ -2889,6 +2934,8 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
   const executedActions: any[] = [];
   const executedQueryKeys = new Set<string>();
   let modelUsed: string | null = null;
+  const nativeTurnStartedAt = Date.now();
+  const NATIVE_TURN_BUDGET_MS = 30_000;
 
   const makeHeldStub = (name: string, args: any) => ({
     type: name === 'fetch_and_save_web_resource' ? 'FETCH_WEB_RESOURCE' : name.toUpperCase(),
@@ -2909,6 +2956,12 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
   console.log(`[NativeFC] Filtered ${TOOL_SCHEMAS.length} schemas → ${cutoverToolSchemas.length} cutover-approved tools: [${cutoverToolSchemas.map(t => t.name).join(', ')}]`);
 
   for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
+    if (Date.now() - nativeTurnStartedAt >= NATIVE_TURN_BUDGET_MS) {
+      console.warn('[NativeFC] [TIME_BUDGET] NativeFC time budget reached; stopping tool loop.');
+      return executedActions.length > 0
+        ? { outcome: 'partial', reason: 'time_budget_reached', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed }
+        : { outcome: 'fallback', reason: 'time_budget_reached', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed };
+    }
     const requestBody: any = {
       contents,
       generationConfig: { temperature: 0.2, maxOutputTokens: 2048, topK: 40, topP: 0.95 },
@@ -2918,9 +2971,14 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
     let parts: any[] | null = null;
     const allExhausted = chain.every(isQuotaExhausted);
     for (const model of chain) {
+      const remaining = NATIVE_TURN_BUDGET_MS - (Date.now() - nativeTurnStartedAt);
+      if (remaining < 2_000) {
+        console.warn('[NativeFC] [TIME_BUDGET] Reached before trying model=' + model + ' — skipping.');
+        break;
+      }
       if (!allExhausted && isQuotaExhausted(model)) continue;
       console.log(`[NativeFC] [ATTEMPT] turn=${turn + 1} model=${model}`);
-      const res = await callGeminiOnceWithTools(model, requestBody, opts.apiKey);
+      const res = await callGeminiOnceWithTools(model, requestBody, opts.apiKey, Math.min(12_000, remaining));
       if (res.ok && res.parts) {
         parts = res.parts;
         modelUsed = model;
@@ -2928,6 +2986,13 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
       }
     }
     if (!parts) {
+      const remainingForFallback = NATIVE_TURN_BUDGET_MS - (Date.now() - nativeTurnStartedAt);
+      if (remainingForFallback < 4_000) {
+        console.warn('[NativeFC] [TIME_BUDGET] No time left for OpenAI-style fallback.');
+        return executedActions.length > 0
+          ? { outcome: 'partial', reason: 'time_budget_reached', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed }
+          : { outcome: 'fallback', reason: 'time_budget_reached', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed };
+      }
       const oa = await callOpenAIStyleToolsFallback(fcSystemInstruction, contents, openAiTools, true);
       if (!oa.success) {
         return { outcome: 'fallback', reason: `fc_call_failed_turn_${turn + 1}`, executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed };
@@ -3186,7 +3251,7 @@ async function callTutorDirector(systemInstruction: string, userPrompt: string):
       },
       chain,
     );
-    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 25_000));
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 12_000));
     const result: any = await Promise.race([call, timeout]);
     if (!result?.success || !result.content) {
       console.warn('[TutorEngine] director model unavailable, using fallback policy', result?.error || 'timeout');
@@ -3279,6 +3344,8 @@ async function handleStreamingResponse(
   const { stream, handler } = createStreamResponse();
   handler.startHeartbeat(15_000);
   const thinkingSteps: any[] = [];
+  const requestStartedAt = Date.now();
+  const REQUEST_TIME_BUDGET_MS = 65_000;
 
   const abortController = new AbortController();
   handler.onClientDisconnect?.(() => abortController.abort());
@@ -3455,6 +3522,13 @@ async function handleStreamingResponse(
       }
 
       const userContext = await contextService.getUserContext(userId);
+      let chatSessionHistoryText = '';
+      try {
+        const recentSessions = await contextService.getRecentChatSessions(userId, sessionId, 20);
+        chatSessionHistoryText = buildChatSessionHistoryText(recentSessions, sessionId);
+      } catch (e) {
+        console.warn('[ChatHistory] recent sessions lookup skipped:', String(e));
+      }
       let systemPrompt = promptEngine.createEnhancedSystemPrompt(learningStyle, learningPreferences, userContext, 'light');
 
       if (courseContext && (courseContext.title || courseContext.id)) {
@@ -3476,6 +3550,7 @@ async function handleStreamingResponse(
       const toolInstruction = {
         parts: [{
           text: buildUnifiedSystemInstruction(userContext, courseContext, {
+            chatSessionHistory: chatSessionHistoryText,
             confirmationContext: isAwaitingConfirmation
               ? `**TWO-STAGE CONFIRMATION FLOW (applies to THIS turn only):**
                 Your previous message asked the user to confirm a pending database action. Evaluate the user's latest reply:
@@ -3550,6 +3625,8 @@ async function handleStreamingResponse(
 
           if (nativeResult.outcome === 'plain_text' && nativeResult.plainText) {
             finalText = nativeResult.plainText;
+            generatedText = nativeResult.plainText;
+            try { await processChunk(nativeResult.plainText); } catch (_) { /* already logged */ }
           }
 
           if (nativeResult.outcome === 'fallback') {
@@ -3590,6 +3667,7 @@ async function handleStreamingResponse(
       const currentDateTimeLine = buildCurrentDateTimeLine();
       const reactSystemPrompt = `${buildUnifiedSystemInstruction(userContext, courseContext, {
         schemaText: schemaTextForPlanner,
+        chatSessionHistory: chatSessionHistoryText,
         confirmationContext: isAwaitingConfirmation
           ? `**TWO-STAGE CONFIRMATION FLOW (applies to THIS turn only):**
             Your previous message asked the user to confirm a pending database action. Evaluate the user's latest reply:
@@ -3730,7 +3808,8 @@ Return ONLY the JSON object:`;
             onThinkingStep: recordThinkingStep,
             onConfirmationRequired: (payload) => {
               try { handler.sendConfirmationBatchRequired(payload); } catch (_) {}
-            }
+            },
+            systemInstruction: toolInstruction
           });
           flowLog('streaming', `Native FC turn outcome=${nat.outcome}`, {
             mode: nativeFcMode,
@@ -3750,6 +3829,8 @@ Return ONLY the JSON object:`;
             nativeResult = nat;
             if (nat.outcome === 'plain_text' && nat.plainText) {
               finalText = nat.plainText;
+              generatedText = nat.plainText;
+              try { await processChunk(nat.plainText); } catch (_) { /* already logged */ }
             }
           } else if (nat.outcome === 'partial') {
             executedActions = executedActions.concat(nat.executedActions);
@@ -3757,6 +3838,13 @@ Return ONLY the JSON object:`;
             nativeHandled = true;  // Skip ReAct — we already have the data
             // Propagate to outer scope
             nativeResult = nat;
+          } else if (nat.outcome === 'fallback') {
+            const elapsed = Date.now() - requestStartedAt;
+            if (elapsed > 20_000 || nat.reason === 'time_budget_reached') {
+              console.warn(`[NativeFC] Fallback after ${elapsed}ms (${nat.reason}) — skipping ReAct loop to keep the reply fast.`);
+              nativeHandled = true;
+              nativeResult = nat;
+            }
           }
         } catch (nativeErr: any) {
           console.error('[NativeFC] Crashed — falling back to legacy path:', nativeErr?.message || nativeErr);
@@ -3764,7 +3852,7 @@ Return ONLY the JSON object:`;
       }
 
       if (isAborted()) { console.log('[ABORT] Client disconnected before ReAct loop — bailing.'); return; }
-      while (reactIteration < reactMaxIterations && !manualConfirmationResolved && !nativeHandled) {
+      while (reactIteration < reactMaxIterations && !manualConfirmationResolved && !nativeHandled && (Date.now() - requestStartedAt) < 20_000) {
         if (isAborted()) { console.log(`[ABORT] Client disconnected during ReAct iteration ${reactIteration} — bailing.`); return; }
         reactIteration++;
         recordThinkingStep('reasoning', 'Thinking...', '', 'in-progress');
@@ -4112,7 +4200,7 @@ Return ONLY the JSON object:`;
 
         const phase2SystemInstruction = {
           parts: [{
-            text: `${buildUnifiedSystemInstruction(userContext, courseContext)}${phase2SystemPromptExtra}
+            text: `${buildUnifiedSystemInstruction(userContext, courseContext, { chatSessionHistory: chatSessionHistoryText })}${phase2SystemPromptExtra}
 
 ═══════════════════════════════════════════════
 PHASE 2: FINAL CONVERSATIONAL RESPONSE
@@ -4151,13 +4239,16 @@ You can use Mermaid diagrams (\`\`\`mermaid — use \`flowchart TD\`, NOT \`grap
         const preferred = getPreferredModel(userId, userContext);
 
         // ---- Phase 2 streaming ----
+        const phase2BudgetMs = Math.max(10_000, REQUEST_TIME_BUDGET_MS - (Date.now() - requestStartedAt));
+        console.log(`[FlowDiag:streaming] Phase-2 time budget: ${phase2BudgetMs}ms (elapsed ${Date.now() - requestStartedAt}ms)`);
         const streamResult = await callEnhancedGeminiAPIStream(
           finalContents,
           geminiApiKey,
           processChunk,
           { systemInstruction: phase2SystemInstruction },
           aiModelConfig.streamingChain,
-          preferred
+          preferred,
+          phase2BudgetMs
         );
 
         if (streamResult.success && streamResult.content) {
@@ -4168,21 +4259,37 @@ You can use Mermaid diagrams (\`\`\`mermaid — use \`flowchart TD\`, NOT \`grap
             savePreferredModel(userId, streamResult.modelUsed).catch(console.error);
           }
         } else {
-          console.warn('[FinalResponse] Gemini streaming failed, trying non-streaming fallback...');
-          const fallback = await callEnhancedGeminiAPI(
-            finalContents,
-            geminiApiKey,
-            { systemInstruction: phase2SystemInstruction },
-            aiModelConfig.modelChain,
-            preferred
-          );
+          const remainingForFallback = REQUEST_TIME_BUDGET_MS - (Date.now() - requestStartedAt);
+          console.warn(`[FinalResponse] Gemini streaming failed; remaining budget ${remainingForFallback}ms.`);
+          let fallback: any = { success: false, content: '', error: 'time_budget_reached' };
+          if (remainingForFallback >= 15_000) {
+            console.warn('[FinalResponse] Trying non-streaming fallback...');
+            fallback = await callEnhancedGeminiAPI(
+              finalContents,
+              geminiApiKey,
+              { systemInstruction: phase2SystemInstruction },
+              aiModelConfig.modelChain,
+              preferred
+            );
+          }
           if (!fallback.success || !fallback.content) {
             const errorMsg = "I'm currently experiencing high demand. Please try again in a few minutes.";
             handler.sendContentChunk(errorMsg);
+            let savedError: any = null;
+            try {
+              savedError = await saveChatMessage({
+                userId, sessionId, content: errorMsg, role: 'assistant',
+                isError: false,
+                messageIdToUpdate: aiMessageIdToUpdate,
+                thinkingSteps
+              });
+            } catch (saveErr) {
+              console.warn('[FinalResponse] Could not save rate-limit message:', String(saveErr));
+            }
             handler.sendDone({
               response: errorMsg,
-              aiMessageId: null,
-              aiMessageTimestamp: null,
+              aiMessageId: savedError?.id ?? null,
+              aiMessageTimestamp: savedError?.timestamp ?? null,
               userMessageId, userMessageTimestamp, sessionId, userId,
               executedActions: truncateActionResults(executedActions),
               images: null,
@@ -4717,6 +4824,11 @@ serve(async (req) => {
     }
 
     const userContext = await contextService.getUserContext(userId);
+    let chatSessionHistoryTextNS = '';
+    try {
+      const recentSessionsNS = await contextService.getRecentChatSessions(userId, sessionId, 20);
+      chatSessionHistoryTextNS = buildChatSessionHistoryText(recentSessionsNS, sessionId);
+    } catch { /* continue */ }
     let systemPrompt = promptEngine.createEnhancedSystemPrompt(learningStyle, learningPreferences, userContext, 'light');
     if (systemPromptOverride && systemPromptOverride.length > 0) {
       systemPrompt = `${systemPromptOverride}\n\n${systemPrompt}`;
@@ -4794,7 +4906,7 @@ serve(async (req) => {
 
         const phase2SystemInstruction = {
           parts: [{
-            text: `${buildUnifiedSystemInstruction(userContext, courseContext)}
+            text: `${buildUnifiedSystemInstruction(userContext, courseContext, { chatSessionHistory: chatSessionHistoryTextNS })}
 
 ═══════════════════════════════════════════════
 PHASE 2: FINAL CONVERSATIONAL RESPONSE

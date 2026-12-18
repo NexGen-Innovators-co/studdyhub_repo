@@ -5,6 +5,54 @@ import { parseConstraintViolation } from './sanitize.ts';
 
 export type { ConstraintViolation } from './sanitize.ts';
 
+// Tables whose rows belong to exactly one user. Queries on these tables are
+// always scoped to the requesting user, even though the service client uses
+// the service-role key (which bypasses RLS).
+const USER_SCOPED_TABLES = new Set([
+    'notes', 'documents', 'document_folders', 'flashcards', 'flashcard_stats',
+    'quizzes', 'quiz_attempts', 'schedule_items', 'user_learning_goals',
+    'class_recordings', 'ai_podcasts', 'ai_user_memory', 'chat_sessions',
+    'chat_messages', 'chat_tutor_states', 'chat_session_memory_stats',
+    'user_stats', 'achievements', 'course_enrollments', 'calendar_integrations',
+    'kid_roadmap_steps', 'podcast_credit_transactions', 'podcast_credits',
+    'podcast_recordings', 'user_education_profiles', 'user_activity_tracking',
+    'user_daily_activity', 'user_session_digests'
+]);
+
+// Turn a model-style OR/AND group such as
+//   { or: [ { subject: { ilike: '%math%' } }, { title: { ilike: '%math%' } } ] }
+// into PostgREST logic-tree syntax: "subject.ilike.%math%,title.ilike.%math%".
+function buildLogicFilterExpression(raw: any): string | null {
+    const formatValue = (v: any): string => {
+        const s = String(v ?? '');
+        if (/[,()]/.test(s)) return `"${s.replace(/"/g, '\\"')}"`;
+        return s;
+    };
+    if (typeof raw === 'string') return raw.trim() || null;
+    if (!Array.isArray(raw)) return null;
+    const clauses: string[] = [];
+    for (const entry of raw) {
+        if (!entry) continue;
+        if (typeof entry === 'string') { clauses.push(entry); continue; }
+        if (typeof entry !== 'object') continue;
+        for (const [col, val] of Object.entries(entry)) {
+            if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+                for (const [opRaw, opVal] of Object.entries(val as any)) {
+                    const op = opRaw.replace(/^[$_]/, '');
+                    if (op === 'in' && Array.isArray(opVal)) {
+                        clauses.push(`${col}.in.(${opVal.map(formatValue).join(',')})`);
+                    } else if (opVal !== undefined && opVal !== null) {
+                        clauses.push(`${col}.${op}.${formatValue(opVal)}`);
+                    }
+                }
+            } else {
+                clauses.push(`${col}.eq.${formatValue(val)}`);
+            }
+        }
+    }
+    return clauses.length > 0 ? clauses.join(',') : null;
+}
+
 export class StuddyHubActionsService {
     supabase: any;
     private userAuthToken: string | null = null;
@@ -58,7 +106,15 @@ export class StuddyHubActionsService {
             'goals': 'user_learning_goals',
             'learning_goal': 'user_learning_goals',
             'learning_goals': 'user_learning_goals',
-            'user_learning_goal': 'user_learning_goals'
+            'user_learning_goal': 'user_learning_goals',
+            'chat_session': 'chat_sessions',
+            'chat_sessions': 'chat_sessions',
+            'conversation': 'chat_sessions',
+            'conversations': 'chat_sessions',
+            'chat_history': 'chat_sessions',
+            'chat': 'chat_sessions',
+            'chat_message': 'chat_messages',
+            'chat_messages': 'chat_messages'
         };
 
         if (TABLE_ALIASES[targetTable]) {
@@ -185,6 +241,12 @@ export class StuddyHubActionsService {
         const cleanData = sanitizeForTable(targetTable, replacedData);
         let cleanFilters = sanitizeForTable(targetTable, replacedFilters);
 
+        const isUserScopedTable = USER_SCOPED_TABLES.has(targetTable);
+        const withUserScope = (filtersObj: any) => {
+            if (!isUserScopedTable) return filtersObj;
+            return { ...(filtersObj || {}), user_id: userId };
+        };
+
         // Resolve runtime placeholder tokens (e.g. date.today_start) into
         // concrete ISO timestamps so Postgres receives valid values.
         const resolveDatePlaceholders = (val: any): any => {
@@ -235,6 +297,17 @@ export class StuddyHubActionsService {
                 const fv = filtersObj[fk];
                 if (RESERVED_QUERY_KEYS.has(fk)) {
                     console.log(`[applyFiltersToQuery] Skipping reserved query control key '${fk}'`);
+                    continue;
+                }
+
+                if (fk === 'or' || fk === 'and') {
+                    const expression = buildLogicFilterExpression(fv);
+                    if (expression && typeof q[fk] === 'function') {
+                        try { q[fk](expression); }
+                        catch (e) { console.warn(`[applyFiltersToQuery] ${fk} group failed`, { e }); }
+                    } else {
+                        console.warn(`[applyFiltersToQuery] Unsupported ${fk} filter shape; skipping.`, fv);
+                    }
                     continue;
                 }
 
@@ -302,7 +375,7 @@ export class StuddyHubActionsService {
 
         try {
             if (operation === 'INSERT') {
-                if (!cleanData.user_id) {
+                if (isUserScopedTable || !cleanData.user_id) {
                     cleanData.user_id = userId;
                 }
 
@@ -509,7 +582,7 @@ export class StuddyHubActionsService {
                 }
                 console.log('[ActionsService] UPDATE payload:', JSON.stringify({ table: targetTable, dataKeys: Object.keys(cleanData), hasContent: 'content' in cleanData, contentLength: (cleanData.content || '').length, filters: cleanFilters }));
                 let query: any = this.supabase.from(targetTable).update(cleanData);
-                query = applyFiltersToQuery(query, cleanFilters);
+                query = applyFiltersToQuery(query, withUserScope(cleanFilters));
                 const { data: result, error } = await query.select();
                 if (error) throw error;
 
@@ -528,7 +601,7 @@ export class StuddyHubActionsService {
             }
 
             let query = this.supabase.from(targetTable).delete();
-            query = applyFiltersToQuery(query, cleanFilters);
+            query = applyFiltersToQuery(query, withUserScope(cleanFilters));
             
             const { error } = await query;
             if (error) throw error;
@@ -553,7 +626,7 @@ export class StuddyHubActionsService {
                 }
 
                 let query = this.supabase.from(targetTable).select(selectCols);
-                query = applyFiltersToQuery(query, cleanFilters);
+                query = applyFiltersToQuery(query, withUserScope(cleanFilters));
                 
                 if (order) {
                     let column = '';
@@ -647,7 +720,7 @@ export class StuddyHubActionsService {
                     if (Array.isArray(result) && result.length >= effectiveLimit) {
                         try {
                             let countQuery = this.supabase.from(targetTable).select('*', { count: 'exact', head: true });
-                            countQuery = applyFiltersToQuery(countQuery, cleanFilters);
+                            countQuery = applyFiltersToQuery(countQuery, withUserScope(cleanFilters));
                             const countRes: any = await countQuery;
                             if (countRes.count !== null && countRes.count !== undefined) {
                                 totalCount = countRes.count;
