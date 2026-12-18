@@ -202,6 +202,13 @@ const Auth = () => {
   }, [authIndex, authTestimonials.length, rightView]);
   const navigate = useNavigate();
 
+  // Warm the app shell while the user is on the login page so the move to the
+  // workspace does not wait for another script download.
+  useEffect(() => {
+    const t = setTimeout(() => { void import('./Index'); }, 400);
+    return () => clearTimeout(t);
+  }, []);
+
   // guided walkthrough component displayed as a vertical path of key features
   const Walkthrough = ({ onFinish }: { onFinish?: () => void }) => {
     const steps = [

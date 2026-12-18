@@ -1,28 +1,37 @@
 // src/components/layout/TabContent.tsx
-import React, { useMemo, useState, useCallback, useRef, useEffect } from 'react';
-import { NotesList } from '../../notes/components/NotesList';
-import { NoteEditor } from '../../notes/components/NoteEditor';
-import { ClassRecordings } from '../../classRecordings/components/ClassRecordings';
-import { Schedule } from '../../schedules/components/Schedule';
-import AIChat from '../../aiChat/components/AiChat';
-import { DocumentUpload } from '../../documents/components/DocumentUpload';
-import { UserSettings } from '../../userSettings/components/UserSettings';
-import Dashboard from '../../dashboard/components/Dashboard';
+import React, { Suspense, useMemo, useState, useCallback, useRef, useEffect } from 'react';
 import { Note } from '../../../types/Note';
 import { ClassRecording, ScheduleItem, Message, Quiz } from '../../../types/Class';
 import { Document, UserProfile } from '../../../types/Document';
 import ErrorBoundary from './ErrorBoundary';
-
-import { SocialFeed, SocialFeedHandle } from '../../social/components/SocialFeed';
-import { Quizzes } from '../../quizzes/components/Quizzes';
+import type { SocialFeedHandle } from '../../social/components/SocialFeed';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
-import { ChatSessionsListMobile } from '../../aiChat/components/ChatSessionsListMobile';
-import { NotificationsPage } from '../../notifications/components/NotificationsPage';
-import { CourseLibrary } from '../../courseLibrary/components/CourseLibrary';
-import { FlashcardsLibrary } from '../../flashcards/components/FlashcardsLibrary';
-import { AnalyticsPage } from '../../dashboard/components/AnalyticsPage';
-import { CreateNoteFlowDialog } from '../../notes/components/CreateNoteFlowDialog';
 import { Card } from '../../ui/components/card';
+
+// Each tab loads on demand. This keeps the app shell small so login and
+// refresh reach the workspace quickly.
+const NotesList = React.lazy(() => import('../../notes/components/NotesList').then(m => ({ default: m.NotesList })));
+const NoteEditor = React.lazy(() => import('../../notes/components/NoteEditor').then(m => ({ default: m.NoteEditor })));
+const ClassRecordings = React.lazy(() => import('../../classRecordings/components/ClassRecordings').then(m => ({ default: m.ClassRecordings })));
+const Schedule = React.lazy(() => import('../../schedules/components/Schedule').then(m => ({ default: m.Schedule })));
+const AIChat = React.lazy(() => import('../../aiChat/components/AiChat'));
+const DocumentUpload = React.lazy(() => import('../../documents/components/DocumentUpload').then(m => ({ default: m.DocumentUpload })));
+const UserSettings = React.lazy(() => import('../../userSettings/components/UserSettings').then(m => ({ default: m.UserSettings })));
+const Dashboard = React.lazy(() => import('../../dashboard/components/Dashboard'));
+const SocialFeed = React.lazy(() => import('../../social/components/SocialFeed').then(m => ({ default: m.SocialFeed })));
+const Quizzes = React.lazy(() => import('../../quizzes/components/Quizzes').then(m => ({ default: m.Quizzes })));
+const ChatSessionsListMobile = React.lazy(() => import('../../aiChat/components/ChatSessionsListMobile').then(m => ({ default: m.ChatSessionsListMobile })));
+const NotificationsPage = React.lazy(() => import('../../notifications/components/NotificationsPage').then(m => ({ default: m.NotificationsPage })));
+const CourseLibrary = React.lazy(() => import('../../courseLibrary/components/CourseLibrary').then(m => ({ default: m.CourseLibrary })));
+const FlashcardsLibrary = React.lazy(() => import('../../flashcards/components/FlashcardsLibrary').then(m => ({ default: m.FlashcardsLibrary })));
+const AnalyticsPage = React.lazy(() => import('../../dashboard/components/AnalyticsPage').then(m => ({ default: m.AnalyticsPage })));
+const CreateNoteFlowDialog = React.lazy(() => import('../../notes/components/CreateNoteFlowDialog').then(m => ({ default: m.CreateNoteFlowDialog })));
+
+const TabLoader = () => (
+  <div className="flex flex-1 items-center justify-center py-16">
+    <div className="h-7 w-7 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+  </div>
+);
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   BookMarked,
@@ -745,6 +754,7 @@ export const TabContent: React.FC<TabContentProps> = (props) => {
   const shouldRenderLibrary = activeTab === 'library' || visitedTabs.has('library');
 
   return (
+    <Suspense fallback={<TabLoader />}>
     <>
       {/* OTHER TABS - Controlled by Switch (Unmount when inactive) */}
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden" style={{ display: !isSocialOrPodcastActive ? 'flex' : 'none' }}>
@@ -993,5 +1003,6 @@ export const TabContent: React.FC<TabContentProps> = (props) => {
         </div>
       )}
     </>
+    </Suspense>
   );
 };

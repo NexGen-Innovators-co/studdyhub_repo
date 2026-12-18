@@ -2,14 +2,14 @@ import React, { useEffect, useMemo, useState, useTransition } from 'react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { Sidebar } from '../modules/layout/components/Sidebar';
-import LivePodcastViewer from '@/modules/podcasts/components/LivePodcastViewer';
-import LivePodcastHost from '@/modules/podcasts/components/LivePodcastHost';
+const LivePodcastViewer = React.lazy(() => import('@/modules/podcasts/components/LivePodcastViewer'));
+const LivePodcastHost = React.lazy(() => import('@/modules/podcasts/components/LivePodcastHost'));
 import { fetchFullPodcastData, fetchLightPodcastData } from '@/modules/podcasts/hooks/usePodcasts';
 // Lazy-load PodcastPanel so the shell can show a podcast-shaped skeleton while it loads
 const PodcastPanel = React.lazy(() => import('@/modules/podcasts/components/PodcastPanel').then(m => ({ default: m.PodcastPanel })));
 import { Header } from '../modules/layout/components/Header';
 import { TabContent } from '../modules/layout/components/TabContent';
-import { CreateNoteFlowDialog } from '../modules/notes/components/CreateNoteFlowDialog';
+const CreateNoteFlowDialog = React.lazy(() => import('../modules/notes/components/CreateNoteFlowDialog').then(m => ({ default: m.CreateNoteFlowDialog })));
 import { useRef } from 'react';
 import { SocialFeedHandle } from '../modules/social/components/SocialFeed';
 import { useAppContext } from '../hooks/useAppContext';
@@ -722,14 +722,18 @@ const Index = () => {
       <PlatformUpdateBanner />
 
       {/* Create Note Flow Dialog */}
-      <CreateNoteFlowDialog
-        isOpen={isCreateNoteDialogOpen}
-        onClose={() => setIsCreateNoteDialogOpen(false)}
-        onCreateNote={(data) => {
-          setIsCreateNoteDialogOpen(false);
-          handleCreateNoteWithData(data.title, data.content, data.category);
-        }}
-      />
+      {isCreateNoteDialogOpen && (
+        <React.Suspense fallback={null}>
+          <CreateNoteFlowDialog
+            isOpen={isCreateNoteDialogOpen}
+            onClose={() => setIsCreateNoteDialogOpen(false)}
+            onCreateNote={(data) => {
+              setIsCreateNoteDialogOpen(false);
+              handleCreateNoteWithData(data.title, data.content, data.category);
+            }}
+          />
+        </React.Suspense>
+      )}
 
       <div className="flex-1 flex min-h-0 relative overflow-hidden">
         <div className="lg:hidden">
@@ -745,11 +749,13 @@ const Index = () => {
           <div className={currentActiveTab === 'chat' || currentActiveTab === 'notes' ? 'flex h-full min-h-0 flex-col' : 'min-h-full'}>
             {isLiveRoute && liveId ? (
               // Render the live page inline instead of a modal
-              liveHostMode ? (
-                <LivePodcastHost podcastId={liveId} onEndStream={() => navigate('/podcasts')} />
-              ) : (
-                <LivePodcastViewer podcastId={liveId} onClose={() => navigate('/podcasts')} />
-              )
+              <React.Suspense fallback={<div className="p-6 animate-pulse" />}>
+                {liveHostMode ? (
+                  <LivePodcastHost podcastId={liveId} onEndStream={() => navigate('/podcasts')} />
+                ) : (
+                  <LivePodcastViewer podcastId={liveId} onClose={() => navigate('/podcasts')} />
+                )}
+              </React.Suspense>
             ) : isPodcastPage && podcastPageId ? (
               // Render podcast detail page inline; lazy-load the panel and show a podcast-shaped skeleton while loading
               <React.Suspense fallback={
