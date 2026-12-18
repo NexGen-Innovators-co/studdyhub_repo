@@ -486,8 +486,9 @@ export const MessageList = memo(({
         const showDateHeader = lastDateRef.current !== messageDate;
         lastDateRef.current = messageDate;
 
-        // Skip rendering loading states for non-last messages for performance
-        if (message.isLoading && index !== messages.length - 1) {
+        // Skip rendering loading states for non-last messages for performance.
+        // Never hide an optimistic message: it carries the live thinking steps.
+        if (message.isLoading && index !== messages.length - 1 && !message.id.startsWith('optimistic-')) {
             return null;
         }
 

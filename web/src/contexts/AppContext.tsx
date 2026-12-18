@@ -1274,22 +1274,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return list.map(m => m.id === incoming.id ? preserveRichFields(m, incoming) : m);
         }
 
-        // Replace a pending optimistic message from this device with the saved row
+        // Replace a pending optimistic message from this device with the saved row.
+        // Keep the optimistic timestamp so the live list order (user before the
+        // generating assistant message) does not flip when the saved row arrives
+        // with a later server timestamp.
         const optimisticIndex = list.findIndex(
           m => m.id.startsWith('optimistic-') &&
             m.role === incoming.role &&
             m.session_id === incoming.session_id &&
-            (incoming.role === 'user' ? m.content === incoming.content : true)
+            (incoming.role === 'user'
+              ? (m.content === incoming.content || m.content === '[Files attached]' || !incoming.content)
+              : true)
         );
         if (optimisticIndex >= 0) {
           const pending = list[optimisticIndex];
           if (incoming.role === 'assistant' && !incoming.content && !incoming.isError) {
             // Never wipe an active local stream with an empty row.
             if (pending.content || pending.thinking_steps?.length) return list;
-            return list.map((m, i) => i === optimisticIndex ? { ...pending, ...incoming, isLoading: false } : m);
+            return list.map((m, i) => i === optimisticIndex ? { ...pending, ...incoming, isLoading: false, timestamp: pending.timestamp } : m);
           }
           const replacement = incoming.role === 'assistant' ? preserveRichFields(pending, incoming) : incoming;
-          return list.map((m, i) => i === optimisticIndex ? replacement : m);
+          return list.map((m, i) => i === optimisticIndex ? { ...replacement, timestamp: pending.timestamp } : m);
         }
         return [...list, incoming];
       });
