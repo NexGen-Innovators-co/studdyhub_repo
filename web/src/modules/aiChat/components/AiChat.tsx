@@ -259,6 +259,9 @@ const AIChat: React.FC<AIChatProps> = ({
     imageMimeType: string | null;
   } | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
+  // Documents/notes added for the NEXT message only. They show as input badges
+  // and on that message, then clear after send. The session keeps them as sources.
+  const [pendingDocumentIds, setPendingDocumentIds] = useState<string[]>([]);
   const {
     jobsById: preflightJobsById,
     attachFiles: preflightAttachFiles,
@@ -440,6 +443,10 @@ const AIChat: React.FC<AIChatProps> = ({
     progress: 0
   });
 
+  useEffect(() => {
+    setPendingDocumentIds([]);
+  }, [activeChatSessionId]);
+
   const loadSessionDocuments = useCallback(async (sessionId: string) => {
     if (!userProfile?.id) return;
 
@@ -619,7 +626,7 @@ const AIChat: React.FC<AIChatProps> = ({
     setIsLoading(true);
     setIsAiTyping(true);
 
-    if (!inputMessage.trim() && attachedFiles.length === 0 && selectedDocumentIds.length === 0) {
+    if (!inputMessage.trim() && attachedFiles.length === 0 && pendingDocumentIds.length === 0) {
       toast.error('Please enter a message, attach files, or select documents/notes.');
       setIsLoading(false);
       setIsCurrentlySending(false);
@@ -637,14 +644,25 @@ const AIChat: React.FC<AIChatProps> = ({
         return;
       }
 
+      // Files attached with this message become session documents too.
+      const preflightDocIds = attachedFiles
+        .map(af => preflightJobsById.get(af.id)?.docId)
+        .filter((id): id is string => Boolean(id));
+      const sessionDocIds = [...new Set([
+        ...selectedDocumentIds,
+        ...pendingDocumentIds,
+        ...preflightDocIds,
+      ])];
+
       if (activeChatSessionId) {
-        try { await apiClient.patch(`chat/sessions/${activeChatSessionId}`, { document_ids: selectedDocumentIds, updated_at: new Date().toISOString() }); } catch { }
+        try { await apiClient.patch(`chat/sessions/${activeChatSessionId}`, { document_ids: sessionDocIds, updated_at: new Date().toISOString() }); } catch { }
       }
 
-      const documentIds = selectedDocumentIds.filter(id =>
+      // Only the documents/notes attached with THIS message go on it.
+      const documentIds = pendingDocumentIds.filter(id =>
         documents.some(doc => doc.id === id)
       );
-      const noteIds = selectedDocumentIds.filter(id =>
+      const noteIds = pendingDocumentIds.filter(id =>
         notes.some(note => note.id === id)
       );
 
@@ -724,7 +742,7 @@ const AIChat: React.FC<AIChatProps> = ({
         })
       );
       const recordingContextFiles = recordings
-        .filter(recording => selectedDocumentIds.includes(recording.id))
+        .filter(recording => pendingDocumentIds.includes(recording.id))
         .map(recording => {
           const content = [
             `Class recording: ${recording.title || 'Untitled recording'}`,
@@ -752,6 +770,9 @@ const AIChat: React.FC<AIChatProps> = ({
         [...filesForBackend, ...recordingContextFiles]
       );
       if (sendSucceeded === false) return;
+      // Keep the documents in the session sources and clear the input badges.
+      onSelectionChange([...new Set([...selectedDocumentIds, ...pendingDocumentIds, ...preflightDocIds])]);
+      setPendingDocumentIds([]);
       setInputValue('');
       void logUserActivity(userProfile?.id, 'chat', 10);
 
@@ -799,10 +820,12 @@ const AIChat: React.FC<AIChatProps> = ({
     userProfile?.id,
     activeChatSessionId,
     selectedDocumentIds,
+    pendingDocumentIds,
     documents,
     recordings,
     notes,
     onSendMessageToBackend,
+    onSelectionChange,
     isCurrentlySending,
     checkAiMessageLimit,
     messages,
@@ -1078,6 +1101,14 @@ const AIChat: React.FC<AIChatProps> = ({
   }, [mergedDocuments, selectedDocumentIds]);
 
   const handleSourceSelectionChange = useCallback((ids: string[]) => {
+    const addedIds = ids.filter(id => !selectedDocumentIds.includes(id));
+    const removedIds = selectedDocumentIds.filter(id => !ids.includes(id));
+    if (addedIds.length > 0) {
+      setPendingDocumentIds(prev => [...new Set([...prev, ...addedIds])]);
+    }
+    if (removedIds.length > 0) {
+      setPendingDocumentIds(prev => prev.filter(id => !removedIds.includes(id)));
+    }
     onSelectionChange(ids);
     if (!activeChatSessionId || activeChatSessionId.startsWith('offline-') || !navigator.onLine) return;
 
@@ -1088,7 +1119,19 @@ const AIChat: React.FC<AIChatProps> = ({
       console.error('Failed to save chat sources:', error);
       toast.error('Your source selection could not be saved. Try again.');
     });
-  }, [activeChatSessionId, onSelectionChange]);
+  }, [activeChatSessionId, onSelectionChange, selectedDocumentIds]);
+
+  // Remove a pending input badge. It also leaves the session sources if it was
+  // added for this message only.
+  const handlePendingSourcesChange = useCallback((nextPendingIds: string[]) => {
+    setPendingDocumentIds(nextPendingIds);
+    const nextSessionIds = selectedDocumentIds.filter(id =>
+      !pendingDocumentIds.includes(id) || nextPendingIds.includes(id)
+    );
+    if (nextSessionIds.length !== selectedDocumentIds.length) {
+      handleSourceSelectionChange(nextSessionIds);
+    }
+  }, [handleSourceSelectionChange, pendingDocumentIds, selectedDocumentIds]);
 
   const sourceItems = useMemo<WorkspaceSource[]>(() => [
     ...notes.map(note => ({
@@ -1602,7 +1645,7 @@ const AIChat: React.FC<AIChatProps> = ({
                     </Button>
                   </div>
                 )}
-                {attachedFiles.length > 0 || selectedDocumentIds.length > 0 ? (
+                {attachedFiles.length > 0 || pendingDocumentIds.length > 0 ? (
                   <div className="mb-2">
                     <ContextBadges
                       attachedFiles={attachedFiles.map(af => {
@@ -1616,8 +1659,8 @@ const AIChat: React.FC<AIChatProps> = ({
                       selectedDocumentTitles={selectedDocumentTitles}
                       selectedNoteTitles={selectedNoteTitles}
                       handleRemoveAllFiles={handleRemoveAllFiles}
-                      onSelectionChange={handleSourceSelectionChange}
-                      selectedDocumentIds={selectedDocumentIds}
+                      onSelectionChange={handlePendingSourcesChange}
+                      selectedDocumentIds={pendingDocumentIds}
                       documents={mergedDocuments}
                       recordings={recordings}
                       notes={notes}

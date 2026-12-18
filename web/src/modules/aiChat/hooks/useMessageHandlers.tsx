@@ -172,12 +172,10 @@ export const useMessageHandlers = () => {
         documentId: f.documentId as string,
       }));
 
-      // Use selectedDocumentIds from app context as the source-of-truth
-      // for attached documents when the caller doesn't provide explicit ids.
+      // Only documents/notes attached with THIS message belong on it. Session
+      // documents stay available to the AI through chat_sessions.document_ids.
       const finalAttachedDocumentIds = [...new Set([
-        ...((attachedDocumentIds && attachedDocumentIds.length > 0)
-          ? attachedDocumentIds
-          : (selectedDocumentIds || [])),
+        ...(attachedDocumentIds || []),
         ...preuploadedDocIds,
       ])];
       const finalAttachedNoteIds = attachedNoteIds || [];
