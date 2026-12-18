@@ -1788,7 +1788,7 @@ async function executeAIActions(
   userId: string,
   sessionId: string,
   aiResponse: string
-): Promise<{ executedActions: any[]; modifiedResponse: string; forceCompose: boolean }> {
+): Promise<{ executedActions: any[]; modifiedResponse: string; forceCompose: boolean; awaitingConfirmation: boolean }> {
   const executedActions: any[] = [];
   let modifiedResponse = aiResponse;
 
@@ -1856,7 +1856,12 @@ async function executeAIActions(
       .trim();
   }
 
-  return { executedActions, modifiedResponse, forceCompose: reactActions.length > 0 };
+  return {
+    executedActions,
+    modifiedResponse,
+    forceCompose: reactActions.length > 0,
+    awaitingConfirmation: executedActions.some(isNeedsConfirmationAction),
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5112,6 +5117,10 @@ serve(async (req) => {
       : (finalResponse.userMessage || 'I apologize, but I was unable to generate a response. Please try again.');
 
     const actionResult = await executeAIActions(userId, sessionId, rawModelResponse);
+    const pendingConfirmationActions = actionResult.executedActions.filter(isNeedsConfirmationAction);
+    const pendingConfirmationPayload = pendingConfirmationActions.length > 0
+      ? buildBatchConfirmationPayload(pendingConfirmationActions)
+      : null;
     let generatedText = sanitizeAssistantOutput(actionResult.modifiedResponse);
     generatedText = enrichResponseWithActionData(generatedText, actionResult.executedActions);
     generatedText = enhanceYouTubeLinks(generatedText);
@@ -5366,6 +5375,8 @@ CRITICAL: Respond strictly in direct, conversational natural language (Markdown)
       modelTier: aiModelConfig.tier,
       steps: reasoningSteps,
       executedActions: actionResult.executedActions.map(a => ({ type: a.type, success: a.success, timestamp: a.timestamp })),
+      awaitingConfirmation: actionResult.awaitingConfirmation,
+      pendingConfirmation: pendingConfirmationPayload,
       images: nonStreamImages.length > 0 ? nonStreamImages : null,
       imageUrl: nonStreamImages.length > 0 ? nonStreamImages[0].url : undefined
     }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });

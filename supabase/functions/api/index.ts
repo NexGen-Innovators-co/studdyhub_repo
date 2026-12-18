@@ -315,7 +315,11 @@ serve(async (req: Request) => {
     if (resource === "quizzes") {
       const sub = subPath[1];
       if (method === "GET" && !subId) {
-        const { data, error } = await supabase.from("quizzes").select("*").eq("user_id", userId);
+        const { data, error } = await supabase
+          .from("quizzes")
+          .select("*")
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false });
         if (error) throw error;
         return ok(data);
       }

@@ -7,6 +7,7 @@ import ErrorBoundary from './ErrorBoundary';
 import type { SocialFeedHandle } from '../../social/components/SocialFeed';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Card } from '../../ui/components/card';
+import type { PendingConfirmationBatch } from '../../aiChat/types/chatTypes';
 
 // Each tab loads on demand. This keeps the app shell small so login and
 // refresh reach the workspace quickly.
@@ -175,6 +176,9 @@ interface TabContentProps {
   setSocialFeedRef?: (ref: RefObject<SocialFeedHandle>) => void;
   onSuggestAiCorrection?: (prompt: string) => Promise<void>;
   onSearchNotes?: (searchQuery: string) => Promise<Note[]>;
+  pendingConfirmation?: PendingConfirmationBatch | null;
+  onRespondToConfirmation?: (accepted: boolean, customText?: string) => Promise<boolean | void> | void;
+  onDismissConfirmation?: () => void;
 }
 
 
@@ -556,6 +560,9 @@ export const TabContent: React.FC<TabContentProps> = (props) => {
     onEditAndResendMessage: props.onEditAndResendMessage,
     streamingState: props.streamingState,
     isSubmittingUserMessage: props.isSubmittingUserMessage,
+    pendingConfirmation: props.pendingConfirmation,
+    onRespondToConfirmation: props.onRespondToConfirmation,
+    onDismissConfirmation: props.onDismissConfirmation,
     userProfile: userProfile,
     onSuggestAiCorrection: props.onSuggestAiCorrection,
     hasMoreMessages: props.hasMoreMessages,
@@ -653,7 +660,10 @@ export const TabContent: React.FC<TabContentProps> = (props) => {
       props.onPauseGeneration,
       props.onResumeGeneration,
       props.onEditAndResendMessage,
-      props.streamingState
+      props.streamingState,
+      props.pendingConfirmation,
+      props.onRespondToConfirmation,
+      props.onDismissConfirmation
     ]);
 
   const documentsProps = useMemo(() => ({

@@ -144,6 +144,7 @@ interface AppContextType extends AppState {
   // ← Added socialData to the interface
   socialData: ReturnType<typeof useSocialData>;
   refreshNotes: () => Promise<void>; // Add this
+  refreshQuizzes: () => Promise<void>;
   refreshData: (dataType: keyof DataLoadingState) => void; // Added generic refresh
   dataLoading: DataLoadingState;
   navigateToNote: (noteId: string | null) => void; // Fix the syntax error
@@ -364,6 +365,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     loadSpecificDocuments,
     loadSpecificNotes,
     refreshNotes,
+    refreshQuizzes,
     retryLoading,
   } = appData;
 
@@ -459,6 +461,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     socialRefreshRef.current = socialData.throttledRefresh;
   }, [socialData.throttledRefresh]);
+  useEffect(() => {
+    const handleRefreshQuizzes = () => {
+      void refreshQuizzes();
+    };
+    window.addEventListener('refresh-quizzes', handleRefreshQuizzes);
+    return () => window.removeEventListener('refresh-quizzes', handleRefreshQuizzes);
+  }, [refreshQuizzes]);
   const navigateToNote = useCallback((noteId: string | null) => {
     if (noteId) {
       navigate(`/notes/${noteId}`, { replace: true });
@@ -1527,6 +1536,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         case 'documents':
           loadDataIfNeeded('documents');
           break;
+        case 'quizzes':
+          loadDataIfNeeded('quizzes');
+          break;
         case 'settings':
           loadDataIfNeeded('quizzes');
           break;
@@ -1649,6 +1661,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setIsLoadingSession,
     socialData,
     refreshNotes,
+    refreshQuizzes,
     refreshData: refreshData,
     dataLoading: appData.dataLoading,
     navigateToNote,

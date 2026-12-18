@@ -1,5 +1,5 @@
 // src/components/quizzes/Quizzes.tsx - REDESIGNED
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ClassRecording, Quiz } from '../../../types/Class';
 import { QuizAttempt } from '../../../types/Class';
@@ -66,7 +66,7 @@ export const Quizzes: React.FC<QuizzesProps> = ({ quizzes, recordings, onGenerat
   const params = useParams();
   const [selectedRecording, setSelectedRecording] = useState<string>('');
     // Get userName from context (userProfile or user)
-    const { userProfile, user } = useAppContext();
+    const { userProfile, user, refreshQuizzes } = useAppContext();
     const userName = userProfile?.full_name || userProfile?.username || user?.email || 'Player';
   const [localQuizzes, setLocalQuizzes] = useState<Quiz[]>(quizzes);
   const [numQuestions, setNumQuestions] = useState<number>(5);
@@ -136,6 +136,17 @@ export const Quizzes: React.FC<QuizzesProps> = ({ quizzes, recordings, onGenerat
   useEffect(() => {
     setLocalQuizzes(quizzes);
   }, [quizzes]);
+
+  const refreshQuizzesRef = useRef(refreshQuizzes);
+  useEffect(() => {
+    refreshQuizzesRef.current = refreshQuizzes;
+  }, [refreshQuizzes]);
+
+  useEffect(() => {
+    if (userId) {
+      void refreshQuizzesRef.current();
+    }
+  }, [userId]);
 
   const { userStats, isLoadingStats, bestAttempts, recordQuizAttempt, fetchUserStats } = useQuizTracking(userId);
 

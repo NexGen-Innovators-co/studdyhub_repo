@@ -19,6 +19,8 @@ import { DiagramPanel } from './DiagramPanel';
 import { generateId } from '@/modules/classRecordings/utils/helpers';
 import { MessageList } from './MessageList';
 import { ConfirmationModal } from '../../ui/components/ConfirmationModal';
+import { ActionConfirmationDialog } from './ActionConfirmationDialog';
+import type { PendingConfirmationBatch } from '../types/chatTypes';
 import { ClassRecording, Message } from '../../../types/Class';
 import BookPagesAnimation from '../../ui/components/bookloader';
 import { useDragAndDrop } from '../hooks/useDragAndDrop';
@@ -134,6 +136,9 @@ interface AIChatProps {
   ) => Promise<void>;
   streamingState?: any;
   onSuggestAiCorrection?: (prompt: string) => Promise<void>;
+  pendingConfirmation?: PendingConfirmationBatch | null;
+  onRespondToConfirmation?: (accepted: boolean, customText?: string) => Promise<boolean | void> | void;
+  onDismissConfirmation?: () => void;
 }
 
 // ── Extracted outside AIChat to keep stable references across re-renders ──
@@ -211,6 +216,9 @@ const AIChat: React.FC<AIChatProps> = ({
   onEditAndResendMessage,
   streamingState,
   onSuggestAiCorrection,
+  pendingConfirmation,
+  onRespondToConfirmation,
+  onDismissConfirmation,
 }) => {
   // ── Perf: keep input text in a ref (uncontrolled textarea) to avoid
   //    re-rendering the entire 1400+ line component on every keystroke.
@@ -1933,6 +1941,17 @@ const AIChat: React.FC<AIChatProps> = ({
               initialPrompt={detectedImagePrompt}
             />
           )}
+          {pendingConfirmation &&
+            onRespondToConfirmation &&
+            !isSubmittingUserMessage &&
+            !isCurrentlySending &&
+            !streamingState?.isStreaming && (
+              <ActionConfirmationDialog
+                pending={pendingConfirmation}
+                onRespond={onRespondToConfirmation}
+                onDismiss={onDismissConfirmation || (() => {})}
+              />
+            )}
           <ConfirmationModal
             isOpen={showDeleteConfirm}
             onClose={() => setShowDeleteConfirm(false)}
@@ -2157,6 +2176,10 @@ const arePropsEqual = (prevProps: AIChatProps, nextProps: AIChatProps) => {
     prevProps.messages === nextProps.messages &&
     prevProps.selectedDocumentIds === nextProps.selectedDocumentIds &&
     prevProps.onSuggestAiCorrection === nextProps.onSuggestAiCorrection &&
+    prevProps.pendingConfirmation === nextProps.pendingConfirmation &&
+    prevProps.onRespondToConfirmation === nextProps.onRespondToConfirmation &&
+    prevProps.onDismissConfirmation === nextProps.onDismissConfirmation &&
+    prevProps.streamingState?.isStreaming === nextProps.streamingState?.isStreaming &&
     prevProps.documents === nextProps.documents
     && prevProps.recordings === nextProps.recordings
     && prevProps.notes === nextProps.notes

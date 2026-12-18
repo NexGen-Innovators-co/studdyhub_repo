@@ -1419,13 +1419,21 @@ export class StuddyHubActionsService {
                 return { success: false, error: 'Quiz generation returned empty or invalid data' };
             }
 
-            // Normalize questions to mobile-compatible format (correct index instead of correctAnswer text)
-            const normalizedQuestions = quizData.questions.map((q: any) => ({
-                question: q.question,
-                options: q.options,
-                correct: typeof q.correctAnswer === 'number' ? q.correctAnswer : 0,
-                explanation: q.explanation || ''
-            }));
+            // Normalize questions to include both mobile (`correct`) and web/backend (`correctAnswer`) keys
+            const normalizedQuestions = quizData.questions.map((q: any) => {
+                const correctIndex = typeof q.correctAnswer === 'number'
+                    ? q.correctAnswer
+                    : typeof q.correct === 'number'
+                        ? q.correct
+                        : 0;
+                return {
+                    question: q.question,
+                    options: q.options,
+                    correct: correctIndex,
+                    correctAnswer: correctIndex,
+                    explanation: q.explanation || ''
+                };
+            });
 
             // Save to DB
             const quizTitle = params.title || quizData.title;

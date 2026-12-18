@@ -1171,7 +1171,13 @@ export const useAppData = (authUser?: any) => {
               id: q.id || Math.random().toString(36).substr(2, 9),
               question: q.question || '',
               options: q.options || [],
-              correctAnswer: typeof q.correctAnswer === 'number' ? q.correctAnswer : 0,
+              correctAnswer: typeof q.correctAnswer === 'number'
+                ? q.correctAnswer
+                : typeof q.correct === 'number'
+                  ? q.correct
+                  : typeof q.correct_answer === 'number'
+                    ? q.correct_answer
+                    : 0,
               explanation: q.explanation || ''
             })) : []) as QuizQuestion[],
             classId: quiz.class_id,
@@ -1182,6 +1188,8 @@ export const useAppData = (authUser?: any) => {
             source_type: (quiz.source_type || (quiz.title?.toLowerCase().includes('ai smart') ? 'ai' : (quiz.title?.toLowerCase().includes('notes') ? 'notes' : 'recording'))) as any
           };
         });
+
+        formattedQuizzes.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
         // Add new IDs to loaded set
         formattedQuizzes.forEach(quiz => loadedIdsRef.current.quizzes.add(quiz.id));
@@ -2394,6 +2402,14 @@ export const useAppData = (authUser?: any) => {
     loadMoreDocuments: useCallback(() => currentUser?.id && loadDocumentsPage(currentUser.id, false), [currentUser, loadDocumentsPage]),
     loadMoreSchedule: useCallback(() => currentUser?.id && loadSchedulePage(currentUser.id, false), [currentUser, loadSchedulePage]),
     loadMoreQuizzes: useCallback(() => currentUser?.id && loadQuizzesPage(currentUser.id, false), [currentUser, loadQuizzesPage]),
+
+    refreshQuizzes: useCallback(async () => {
+      if (!currentUser?.id || loadingLocksRef.current.has('quizzes')) return;
+      loadedIdsRef.current.quizzes.clear();
+      setDataErrors(prev => ({ ...prev, quizzes: '' }));
+      setDataPagination(prev => ({ ...prev, quizzes: { hasMore: true, offset: 0, total: 0 } }));
+      await loadQuizzesPage(currentUser.id, true);
+    }, [currentUser, loadQuizzesPage]),
 
     // Utility functions
     loadFolders,

@@ -50,6 +50,8 @@ interface StreamingParams {
   onThinkingStep: (step: ThinkingStep) => void;
   onContentChunk: (chunk: string) => void;
   onContentReset?: () => void;
+  onConfirmationRequired?: (payload: unknown) => void;
+  onConfirmationBatchRequired?: (payload: unknown) => void;
   onComplete: (finalMessage: any) => void; // Changed to any to match backend response
   onError: (error: string) => void;
   imageMimeType?: string;
@@ -237,6 +239,9 @@ export const useStreamingChat = (): StreamingChatHook => {
         //console.warn('⚠️ [Streaming] Response is not SSE, falling back to regular mode');
         const data = await response.json();
         // console.debug('[useStreamingChat] non-SSE fallback payload:', data);
+        if (data?.pendingConfirmation) {
+          params.onConfirmationBatchRequired?.(data.pendingConfirmation);
+        }
         if (data.response) {
           params.onContentChunk(data.response);
           params.onComplete(data);
@@ -354,6 +359,14 @@ export const useStreamingChat = (): StreamingChatHook => {
                       });
                     }, 150);
                   }
+                  break;
+                }
+                case 'confirmation_required': {
+                  params.onConfirmationRequired?.(data);
+                  break;
+                }
+                case 'confirmation_batch_required': {
+                  params.onConfirmationBatchRequired?.(data);
                   break;
                 }
                 case 'done': {

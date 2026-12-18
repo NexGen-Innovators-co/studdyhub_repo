@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { supabase } from '../../../integrations/supabase/client';
 import { useAppContext } from '../../../hooks/useAppContext';
@@ -9,6 +9,11 @@ import { v4 as uuidv4 } from 'uuid';
 import { estimateChatRequestTokens, TOKEN_LIMITS, formatTokenCount } from '../utils/tokenCounter';
 import { useStreamingChat } from './useStreamingChat';
 import { offlineStorage, STORES } from '../../../utils/offlineStorage';
+import type { PendingConfirmationBatch } from '../types/chatTypes';
+import {
+  normalizeBatchConfirmation,
+  normalizeSingleConfirmation,
+} from '../utils/confirmation';
 
 export const useMessageHandlers = () => {
   const {
@@ -34,6 +39,14 @@ export const useMessageHandlers = () => {
     streamingState,
     accumulatedDataRef
   } = useStreamingChat();
+
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationBatch | null>(null);
+
+  // A confirmation ask belongs to the chat turn that produced it. Switching
+  // sessions abandons it, just like the mobile ViewModel does.
+  useEffect(() => {
+    setPendingConfirmation(null);
+  }, [activeChatSessionId]);
 
   const buildRichContext = useCallback((
     documentIdsToInclude: string[],
@@ -119,6 +132,7 @@ export const useMessageHandlers = () => {
       return false;
     }
 
+    setPendingConfirmation(null);
     dispatch({ type: 'SET_IS_SUBMITTING_USER_MESSAGE', payload: true });
     dispatch({ type: 'SET_IS_AI_LOADING', payload: true });
 
@@ -415,6 +429,14 @@ export const useMessageHandlers = () => {
               });
             });
           },
+          onConfirmationRequired: (payload: unknown) => {
+            const normalized = normalizeSingleConfirmation(payload);
+            if (normalized) setPendingConfirmation(normalized);
+          },
+          onConfirmationBatchRequired: (payload: unknown) => {
+            const normalized = normalizeBatchConfirmation(payload);
+            if (normalized) setPendingConfirmation(normalized);
+          },
           onContentReset: () => {
             // Clear text that turned out to be reasoning before a tool call
             setChatMessages(prev => {
@@ -565,6 +587,7 @@ export const useMessageHandlers = () => {
             setChatMessages(prev => {
               return prev.filter(msg => !msg.id.startsWith('optimistic-'));
             });
+            setPendingConfirmation(null);
 
             toast.error(`Streaming error: ${error}`);
             dispatch({ type: 'SET_IS_SUBMITTING_USER_MESSAGE', payload: false });
@@ -610,6 +633,16 @@ export const useMessageHandlers = () => {
 
         if (!data || !data.response) {
           throw new Error('Empty response from AI service');
+        }
+
+        // Non-streaming responses (Fast Mode / resume) may carry held actions
+        // that need explicit confirmation; surface the same approval modal.
+        const pendingPayload = data.pendingConfirmation;
+        if (pendingPayload) {
+          const normalized = Array.isArray(pendingPayload.items)
+            ? normalizeBatchConfirmation(pendingPayload)
+            : normalizeSingleConfirmation(pendingPayload);
+          if (normalized) setPendingConfirmation(normalized);
         }
 
         ////console.log('[handleSubmitMessage] Backend response:', data);
@@ -1060,6 +1093,50 @@ export const useMessageHandlers = () => {
     }
   }, [user, activeChatSessionId, handleSubmitMessage]);
 
+  /**
+   * Mirrors mobile AIChatViewModel.respondToConfirmation: clears the pending
+   * batch and sends the user's decision as a normal chat message so the
+   * backend's confirmation ledger resolves the held actions.
+   */
+  const respondToConfirmation = useCallback(async (accepted: boolean, customText?: string) => {
+    const pending = pendingConfirmation;
+    if (!pending) return false;
+
+    setPendingConfirmation(null);
+
+    const trimmed = (customText || '').trim();
+    let message: string;
+    if (accepted && trimmed) {
+      message = `Yes, go ahead. ${trimmed}`;
+    } else if (trimmed) {
+      message = trimmed;
+    } else if (accepted) {
+      message = 'Yes, go ahead.';
+    } else {
+      message = `No, cancel the ${pending.count} pending item(s).`;
+    }
+
+    const streamingEnabled = typeof localStorage !== 'undefined'
+      && localStorage.getItem('ai-streaming-mode') === 'true';
+
+    return handleSubmitMessage(
+      message,
+      [],
+      [],
+      undefined,
+      undefined,
+      undefined,
+      null,
+      null,
+      undefined,
+      streamingEnabled
+    );
+  }, [pendingConfirmation, handleSubmitMessage]);
+
+  const dismissConfirmation = useCallback(() => {
+    setPendingConfirmation(null);
+  }, []);
+
   return {
     handleSubmitMessage,
     handleDeleteMessage,
@@ -1070,9 +1147,12 @@ export const useMessageHandlers = () => {
     handleResumeGeneration,
     handleEditAndResendMessage,
     handleSuggestAiCorrection,
+    respondToConfirmation,
+    dismissConfirmation,
     buildRichContext,
     streamingState, // Export streaming state
     stopStreaming, // Export stop streaming function
+    pendingConfirmation,
   };
 };
 
