@@ -2726,6 +2726,128 @@ async function callGeminiOnceWithTools(
   }
 }
 
+async function callGeminiStreamWithTools(
+  model: string,
+  requestBody: any,
+  apiKey: string,
+  timeoutMs: number,
+  onTextDelta: (text: string) => Promise<void> | void
+): Promise<{ ok: boolean; parts?: any[]; status?: number; error?: string; streamed?: boolean }> {
+  if (isQuotaExhausted(model)) {
+    console.log(`[NativeFC] [CIRCUIT_BREAKER] Skipping model ${model} - quota marked exhausted.`);
+    return { ok: false, status: 429, error: 'quota_circuit_breaker' };
+  }
+  const start = Date.now();
+  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const fcParts: any[] = [];
+  let textAll = '';
+  let streamed = false;
+  try {
+    const response = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal
+    });
+
+    const duration = Date.now() - start;
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.warn(`[NativeFC] [HTTP_FAILURE] model=${model} status=${response.status} in ${duration}ms. Error: ${errorText.substring(0, 200)}`);
+      if (response.status === 429 || response.status === 503) markQuotaExhausted(model, errorText, response.status === 503 ? 5 * 60_000 : undefined);
+      if (response.status === 403 || response.status === 404) {
+        markQuotaExhausted(model, 'permanent_error');
+        console.warn(`[NativeFC] Model ${model} returned ${response.status} — marking as permanently unavailable.`);
+      }
+      return { ok: false, status: response.status, error: errorText.substring(0, 300) };
+    }
+
+    const handleDataPayload = async (payload: string) => {
+      const trimmed = payload.trim();
+      if (!trimmed || trimmed === '[DONE]') return;
+      let parsed: any;
+      try { parsed = JSON.parse(trimmed); } catch { return; }
+      const parts = parsed?.candidates?.[0]?.content?.parts;
+      if (!Array.isArray(parts)) return;
+      for (const p of parts) {
+        if (!p) continue;
+        if (p.functionCall) {
+          fcParts.push(p);
+          continue;
+        }
+        if (typeof p.text === 'string' && !p.thought) {
+          textAll += p.text;
+          // Only stream text while no function call has appeared in this turn.
+          if (fcParts.length === 0 && p.text) {
+            streamed = true;
+            try { await onTextDelta(p.text); } catch { /* ignore client errors */ }
+          }
+        }
+      }
+    };
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const raw = await response.text();
+      const extracted = extractGeminiTextFromStreamText(raw);
+      if (extracted) {
+        textAll = extracted;
+        streamed = true;
+        await onTextDelta(extracted);
+      }
+    } else {
+      const decoder = new TextDecoder();
+      let lineBuffer = '';
+      let done = false;
+      while (!done) {
+        const { value, done: rdone } = await reader.read();
+        done = rdone;
+        if (!value) continue;
+        lineBuffer += decoder.decode(value, { stream: !done });
+        let nl = lineBuffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = lineBuffer.slice(0, nl).replace(/\r$/, '');
+          lineBuffer = lineBuffer.slice(nl + 1);
+          if (line.trim().startsWith('data:')) {
+            await handleDataPayload(line.trim().slice(5));
+          }
+          nl = lineBuffer.indexOf('\n');
+        }
+      }
+      if (lineBuffer.trim().startsWith('data:')) {
+        await handleDataPayload(lineBuffer.trim().slice(5));
+      }
+    }
+
+    const outParts: any[] = [];
+    if (textAll) outParts.push({ text: textAll });
+    outParts.push(...fcParts);
+    if (outParts.length === 0) {
+      console.warn(`[NativeFC] [EMPTY] model=${model} stream returned no content parts after ${Date.now() - start}ms.`);
+      return { ok: false, error: 'no_parts', streamed };
+    }
+    console.log(`[NativeFC] [SUCCESS_STREAM] model=${model} in ${Date.now() - start}ms. Parts: ${outParts.length}.`);
+    return { ok: true, parts: outParts, streamed };
+  } catch (err) {
+    const duration = Date.now() - start;
+    if (err?.name === 'AbortError') {
+      // If text already streamed (and no tool call appeared), keep what the user saw.
+      if (streamed && textAll && fcParts.length === 0) {
+        console.warn(`[NativeFC] [TIMEOUT_PARTIAL] model=${model} aborted after ${duration}ms with ${textAll.length} streamed chars — using partial reply.`);
+        return { ok: true, parts: [{ text: textAll }], streamed: true };
+      }
+      console.warn(`[NativeFC] [TIMEOUT] model=${model} hung for ${duration}ms — skipping.`);
+      return { ok: false, status: 504, error: `model_timeout_${Math.round(timeoutMs / 1000)}s`, streamed };
+    }
+    console.error(`[NativeFC] [EXCEPTION] model=${model} after ${duration}ms:`, err);
+    return { ok: false, error: String(err), streamed };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 function convertGeminiContentsToOpenAIWithTools(systemInstruction: any, contents: any[]): any[] {
   let sysText = '';
   if (systemInstruction) {
@@ -2894,6 +3016,8 @@ async function runNativeFunctionCallingTurn(opts: {
   onThinkingStep: (type: string, title: string, detail: string, status: string, metadata?: any) => void;
   onConfirmationRequired: (payload: any) => void;
   systemInstruction?: any;
+  onContentDelta?: (text: string) => Promise<void> | void;
+  onResetContent?: () => void;
 }): Promise<{
   outcome: 'plain_text' | 'executed' | 'held' | 'fallback' | 'partial';
   reason: string;
@@ -2902,6 +3026,7 @@ async function runNativeFunctionCallingTurn(opts: {
   calls: Array<{ name: string; args: any }>;
   modelUsed: string | null;
   plainText?: string;
+  streamedText?: boolean;
 }> {
   let chain = opts.modelChain?.length ? [...opts.modelChain] : ['gemini-3.7-flash'];
   if (opts.preferredModel && chain.includes(opts.preferredModel)) {
@@ -2936,6 +3061,7 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
   let modelUsed: string | null = null;
   const nativeTurnStartedAt = Date.now();
   const NATIVE_TURN_BUDGET_MS = 30_000;
+  let hasStreamedText = false;
 
   const makeHeldStub = (name: string, args: any) => ({
     type: name === 'fetch_and_save_web_resource' ? 'FETCH_WEB_RESOURCE' : name.toUpperCase(),
@@ -2978,11 +3104,30 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
       }
       if (!allExhausted && isQuotaExhausted(model)) continue;
       console.log(`[NativeFC] [ATTEMPT] turn=${turn + 1} model=${model}`);
-      const res = await callGeminiOnceWithTools(model, requestBody, opts.apiKey, Math.min(12_000, remaining));
+      let streamedThisAttempt = false;
+      const res = await callGeminiStreamWithTools(
+        model, requestBody, opts.apiKey, Math.min(25_000, remaining),
+        async (text: string) => {
+          if (!opts.onContentDelta) return;
+          streamedThisAttempt = true;
+          hasStreamedText = true;
+          await opts.onContentDelta(text);
+        }
+      );
       if (res.ok && res.parts) {
         parts = res.parts;
         modelUsed = model;
+        // If the turn is a tool call, any text streamed before it is not the final answer.
+        const hasFcInTurn = res.parts.some((p: any) => p && p.functionCall);
+        if (hasFcInTurn && streamedThisAttempt) {
+          opts.onResetContent?.();
+          hasStreamedText = false;
+        }
         break;
+      }
+      if (streamedThisAttempt) {
+        opts.onResetContent?.();
+        hasStreamedText = false;
       }
     }
     if (!parts) {
@@ -3003,7 +3148,7 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
       } else if (oa.kind === 'text') {
         const preview = (oa.content || '').trim();
         console.log(`[NativeFC] [PLAIN_TEXT] Model answered without tools (${preview.length} chars): ${preview.substring(0, 200)}`);
-        return { outcome: 'plain_text', reason: 'no_function_calls', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed, plainText: preview };
+        return { outcome: 'plain_text', reason: 'no_function_calls', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed, plainText: preview, streamedText: hasStreamedText };
       } else {
         return { outcome: 'fallback', reason: `fc_empty_response_turn_${turn + 1}`, executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed };
       }
@@ -3016,7 +3161,7 @@ CRITICAL: Respond using the provided function declarations. Do NOT output JSON o
     if (fcParts.length === 0) {
       console.log(`[NativeFC] [PLAIN_TEXT] Model answered without tools (${thought.length} chars): ${thought.substring(0, 200)}`);
       // Don't record thinking step for plain_text — the text becomes the final response directly.
-      return { outcome: 'plain_text', reason: 'no_function_calls', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed, plainText: thought };
+      return { outcome: 'plain_text', reason: 'no_function_calls', executedActions, awaitingConfirmation: false, calls: allCalls, modelUsed, plainText: thought, streamedText: hasStreamedText };
     }
 
     // Model returned both reasoning text and tool calls — stream the reasoning immediately
@@ -3413,6 +3558,15 @@ async function handleStreamingResponse(
     }
   };
 
+  const resetStreamedContent = () => {
+    thinkingBuffer = '';
+    inThinking = false;
+    try { handler.sendContentReset(); } catch { /* stream may be closed */ }
+  };
+
+  // Show the thinking panel right away instead of a bare loading animation.
+  recordThinkingStep('understanding', 'Understanding your question', '', 'completed');
+
   const aiModelConfig = await (async () => {
     try {
       const validator = createSubscriptionValidator();
@@ -3610,7 +3764,9 @@ async function handleStreamingResponse(
             onConfirmationRequired: (payload) => {
               try { handler.sendConfirmationBatchRequired(payload); } catch (_) {}
             },
-            systemInstruction: toolInstruction
+            systemInstruction: toolInstruction,
+            onContentDelta: async (text: string) => { try { await processChunk(text); } catch (_) {} },
+            onResetContent: resetStreamedContent
           });
 
           flowLog('streaming', `Native FC turn outcome=${nativeResult.outcome}`, {
@@ -3626,7 +3782,9 @@ async function handleStreamingResponse(
           if (nativeResult.outcome === 'plain_text' && nativeResult.plainText) {
             finalText = nativeResult.plainText;
             generatedText = nativeResult.plainText;
-            try { await processChunk(nativeResult.plainText); } catch (_) { /* already logged */ }
+            if (!nativeResult.streamedText) {
+              try { await processChunk(nativeResult.plainText); } catch (_) { /* already logged */ }
+            }
           }
 
           if (nativeResult.outcome === 'fallback') {
@@ -3809,7 +3967,9 @@ Return ONLY the JSON object:`;
             onConfirmationRequired: (payload) => {
               try { handler.sendConfirmationBatchRequired(payload); } catch (_) {}
             },
-            systemInstruction: toolInstruction
+            systemInstruction: toolInstruction,
+            onContentDelta: async (text: string) => { try { await processChunk(text); } catch (_) {} },
+            onResetContent: resetStreamedContent
           });
           flowLog('streaming', `Native FC turn outcome=${nat.outcome}`, {
             mode: nativeFcMode,
@@ -3830,7 +3990,9 @@ Return ONLY the JSON object:`;
             if (nat.outcome === 'plain_text' && nat.plainText) {
               finalText = nat.plainText;
               generatedText = nat.plainText;
-              try { await processChunk(nat.plainText); } catch (_) { /* already logged */ }
+              if (!nat.streamedText) {
+                try { await processChunk(nat.plainText); } catch (_) { /* already logged */ }
+              }
             }
           } else if (nat.outcome === 'partial') {
             executedActions = executedActions.concat(nat.executedActions);

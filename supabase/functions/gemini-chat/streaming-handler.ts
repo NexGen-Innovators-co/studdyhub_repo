@@ -1,7 +1,7 @@
 // streaming-handler.ts - Server-Sent Events streaming for agentic thinking
 
 export interface StreamEvent {
-  type: 'thinking_step' | 'content_chunk' | 'done' | 'error' | 'heartbeat' | 'confirmation_required';
+  type: 'thinking_step' | 'content_chunk' | 'content_reset' | 'done' | 'error' | 'heartbeat' | 'confirmation_required';
   data: any;
 }
 
@@ -95,6 +95,14 @@ export class StreamingHandler {
     this.sendEvent({
       type: 'content_chunk',
       data: { content }
+    });
+  }
+
+  /** Clear streamed text that turned out to be reasoning before a tool call. */
+  sendContentReset() {
+    this.sendEvent({
+      type: 'content_reset',
+      data: {}
     });
   }
 

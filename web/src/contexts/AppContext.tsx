@@ -1342,6 +1342,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             isLoading: !base.content,
             isStreaming: true,
           };
+        } else if (eventType === 'content_reset') {
+          next = {
+            ...base,
+            content: '',
+            isLoading: true,
+            isStreaming: true,
+          };
         } else if (eventType === 'content_chunk') {
           next = {
             ...base,

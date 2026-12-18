@@ -409,6 +409,17 @@ export const useMessageHandlers = () => {
               });
             });
           },
+          onContentReset: () => {
+            // Clear text that turned out to be reasoning before a tool call
+            setChatMessages(prev => {
+              return prev.map(msg => {
+                if (msg.id === optimisticAiMessageId) {
+                  return { ...msg, content: '', isStreaming: true, isLoading: true };
+                }
+                return msg;
+              });
+            });
+          },
           onComplete: async (finalData: any) => {
             // Fetch real messages from database using the IDs returned from backend
             const userMessageId = finalData.userMessageId;

@@ -49,6 +49,7 @@ interface StreamingParams {
   userMessageIdToUpdate?: string | null;
   onThinkingStep: (step: ThinkingStep) => void;
   onContentChunk: (chunk: string) => void;
+  onContentReset?: () => void;
   onComplete: (finalMessage: any) => void; // Changed to any to match backend response
   onError: (error: string) => void;
   imageMimeType?: string;
@@ -326,6 +327,12 @@ export const useStreamingChat = (): StreamingChatHook => {
                     thinkingSteps: accumulatedDataRef.current.thinkingSteps,
                   });
                   break;
+                case 'content_reset': {
+                  accumulatedDataRef.current.content = '';
+                  params.onContentReset?.();
+                  broadcastRef.current?.send('content_chunk', { content: '' });
+                  break;
+                }
                 case 'content_chunk': {
                   accumulatedDataRef.current.content += (data.content || data.chunk || '');
                   params.onContentChunk(data.content || data.chunk || '');
