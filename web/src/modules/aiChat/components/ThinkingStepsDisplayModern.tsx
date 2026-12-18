@@ -1,6 +1,6 @@
 import React, { memo, useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronDown, Brain, BookOpen, Lightbulb, Database, ShieldCheck, Zap, Sparkles, CheckCircle2, Loader2, Tag, FileText, Target, MessageSquare, Hash } from 'lucide-react';
+import { ChevronDown, Brain, BookOpen, Lightbulb, Database, ShieldCheck, Zap, Sparkles, CheckCircle2, Loader2, Tag, FileText, Target, MessageSquare, Hash, X } from 'lucide-react';
 import { ThinkingStep } from '@/types/Class';
 import { cn } from '@/lib/utils';
 
@@ -38,11 +38,11 @@ const getStepColor = (type: ThinkingStep['type'], isActive: boolean) => {
 const getStepLabel = (type: ThinkingStep['type']) => {
   switch (type) {
     case 'understanding': return 'Understanding';
-    case 'retrieval': return 'Searching';
-    case 'reasoning': return 'Reasoning';
-    case 'memory': return 'Recalling';
-    case 'verification': return 'Verifying';
-    case 'action': return 'Acting';
+    case 'retrieval': return 'Reading';
+    case 'reasoning': return 'Thinking';
+    case 'memory': return 'Remembering';
+    case 'verification': return 'Checking';
+    case 'action': return 'Doing';
     default: return 'Thinking';
   }
 };
@@ -73,8 +73,12 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
     return null;
   }
 
+  const hasActiveStep = steps.some(s => s.status === 'in-progress' || s.status === 'pending');
+  // Only show a spinner while the reply is still streaming AND a step is active.
+  // Finished steps (and old saved messages) never show a spinner.
+  const isWorking = !!isStreaming && hasActiveStep;
   const currentStep = steps.find(s => s.status === 'in-progress') || steps[steps.length - 1];
-  const isComplete = !isStreaming && steps.every(s => s.status !== 'in-progress' && s.status !== 'pending');
+  const isComplete = !isStreaming && !hasActiveStep;
 
   return (
     <div className={cn("my-4", className)}>
@@ -91,7 +95,7 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
           onClick={() => setIsExpanded(!isExpanded)}
           className="w-full flex items-center gap-3 px-4 py-3 text-left focus:outline-none"
         >
-          {isStreaming ? (
+          {isWorking ? (
             <div className="relative flex h-5 w-5 items-center justify-center">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
               <Brain className="relative h-4 w-4 text-blue-500" />
@@ -103,16 +107,20 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
           <div className="flex-1 min-w-0 flex items-center gap-2">
             <span className={cn(
               "text-sm font-medium",
-              isStreaming ? "text-slate-700 dark:text-slate-200" : "text-slate-600 dark:text-slate-400"
+              isWorking ? "text-slate-700 dark:text-slate-200" : "text-slate-600 dark:text-slate-400"
             )}>
-              {isStreaming ? (
-                currentStep ? `Thinking... ${getStepLabel(currentStep.type)}` : "Thinking Process"
+              {isWorking ? (
+                currentStep ? `Working on your answer: ${getStepLabel(currentStep.type)}` : "Working on your answer"
+              ) : isStreaming ? (
+                "Writing your answer"
+              ) : isComplete ? (
+                "How I answered"
               ) : (
-                "Thought Process"
+                "How I worked on this"
               )}
             </span>
             
-            {elapsedTime > 0 && isStreaming && (
+            {elapsedTime > 0 && isWorking && (
                <span className="text-xs text-slate-400 font-mono">
                  {formatTime(elapsedTime)}
                </span>
@@ -120,7 +128,7 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
             
             {!isStreaming && steps.length > 0 && (
                 <span className="text-xs text-slate-400 bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 rounded-full">
-                    {steps.length} steps
+                    {steps.length} {steps.length === 1 ? 'step' : 'steps'}
                 </span>
             )}
           </div>
@@ -146,10 +154,12 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
               <div className="p-4 space-y-4 bg-slate-50/50 dark:bg-slate-950/30">
                 {steps.map((step, index) => {
                     const isLast = index === steps.length - 1;
-                    const isActive = step.status === 'in-progress';
+                    const isActive = !!isStreaming && step.status === 'in-progress';
+                    const isDone = step.status === 'completed';
+                    const isFailed = step.status === 'failed';
                     
                     return (
-                        <div key={step.id} className="relative pl-6 pb-1">
+                        <div key={step.id || index} className="relative pl-6 pb-1">
                              {/* Vertical Line */}
                              {!isLast && (
                                 <div className="absolute left-[11px] top-6 bottom-[-16px] w-0.5 bg-slate-200 dark:bg-slate-800" />
@@ -173,17 +183,27 @@ export const ThinkingStepsDisplay = memo(({ steps, isStreaming, className }: Thi
                              {/* Step Content */}
                              <div className="flex flex-col gap-1">
                                 <div className="flex items-center gap-2">
-                                    <span className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+                                    <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
                                         {getStepLabel(step.type)}
                                     </span>
                                     {isActive && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
+                                    {isDone && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
+                                    {isFailed && <X className="h-3 w-3 text-amber-500" />}
+                                    {isActive && step.title && (
+                                        <span className="text-sm text-slate-600 dark:text-slate-300">{step.title}</span>
+                                    )}
                                 </div>
-                                <div className="text-sm text-slate-600 dark:text-slate-400">
-                                    {step.title}
-                                </div>
+                                {!isActive && step.title && (
+                                    <span className={cn(
+                                        "text-sm font-medium",
+                                        isFailed ? "text-amber-700 dark:text-amber-400" : "text-slate-700 dark:text-slate-300"
+                                    )}>
+                                        {step.title}
+                                    </span>
+                                )}
                                 {step.detail && (
-                                    <div className="mt-1 text-xs text-slate-500 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-2 font-mono">
-                                        {step.detail}
+                                    <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-words">
+                                        {step.detail.length > 400 ? `${step.detail.slice(0, 400)}…` : step.detail}
                                     </div>
                                 )}
                                 {/* Metadata pills */}

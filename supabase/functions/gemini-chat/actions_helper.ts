@@ -49,6 +49,30 @@ export function getFriendlyActionLabel(actionType: string, params: any): string 
             default: return `DB ${op} on ${tableLabel}`;
         }
     }
+    // Native function-call tool names (snake_case)
+    if (actionType === 'search_web') return `Searching the web for "${params?.query || 'topic'}"`;
+    if (actionType === 'get_referral_code') return 'Checking your referral code';
+    if (actionType === 'read_document') return 'Reading the attached document';
+    if (actionType === 'create_note') return 'Creating a note';
+    if (actionType === 'update_note') return `Updating the note "${params?.noteTitle || 'note'}"`;
+    if (actionType === 'delete_note') return `Deleting the note "${params?.noteTitle || 'note'}"`;
+    if (actionType === 'create_flashcard') return 'Creating a flashcard';
+    if (actionType === 'create_flashcards_from_note') return `Making flashcards from "${params?.noteTitle || 'note'}"`;
+    if (actionType === 'create_quiz') return 'Building a quiz';
+    if (actionType === 'create_schedule_item') return 'Adding a schedule item';
+    if (actionType === 'update_schedule_item') return 'Updating a schedule item';
+    if (actionType === 'delete_schedule_item') return 'Removing a schedule item';
+    if (actionType === 'create_learning_goal') return 'Adding a learning goal';
+    if (actionType === 'create_document_folder') return 'Creating a folder';
+    if (actionType === 'create_class_recording') return 'Saving a class recording';
+    if (actionType === 'create_course') return 'Creating a course';
+    if (actionType === 'create_social_post') return 'Preparing your post';
+    if (actionType === 'generate_podcast') return 'Generating a podcast';
+    if (actionType === 'link_document_to_note') return 'Linking the document to the note';
+    if (actionType === 'fetch_and_save_web_resource') return 'Importing the web page';
+    if (actionType === 'update_user_memory') return 'Saving this to memory';
+    if (actionType === 'update_flashcard_review') return 'Updating your flashcard progress';
+    if (actionType === 'record_quiz_attempt') return 'Recording your quiz result';
     if (actionType === 'GENERATE_IMAGE') return 'Generate image';
     if (actionType === 'ENGAGE_SOCIAL') return 'Social engagement';
     if (actionType === 'WEB_SEARCH') return `Searching web for "${params?.query || 'topic'}"`;

@@ -320,13 +320,22 @@ export const useStreamingChat = (): StreamingChatHook => {
                 case 'heartbeat':
                   // Keep-alive ping from server — just reset the timeout timer
                   break;
-                case 'thinking_step':
-                  accumulatedDataRef.current.thinkingSteps.push(data);
+                case 'thinking_step': {
+                  // A step can be sent again with the same id to update its status
+                  // (for example in-progress -> completed). Replace it in place.
+                  const steps = accumulatedDataRef.current.thinkingSteps;
+                  const existingIndex = steps.findIndex((s: ThinkingStep) => s.id === data.id);
+                  if (existingIndex >= 0) {
+                    steps[existingIndex] = { ...steps[existingIndex], ...data };
+                  } else {
+                    steps.push(data);
+                  }
                   params.onThinkingStep(data);
                   broadcastRef.current?.send('thinking_step', {
                     thinkingSteps: accumulatedDataRef.current.thinkingSteps,
                   });
                   break;
+                }
                 case 'content_reset': {
                   accumulatedDataRef.current.content = '';
                   params.onContentReset?.();

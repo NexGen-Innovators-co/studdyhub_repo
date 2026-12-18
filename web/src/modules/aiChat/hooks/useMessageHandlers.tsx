@@ -51,17 +51,18 @@ export const useMessageHandlers = () => {
     let context = '';
 
     if (selectedDocs.length > 0) {
-      context += 'ATTACHED DOCUMENTS:\n';
+      // Documents stay attached to the chat session, but their full text is NOT
+      // sent with every message. The AI reads them on demand with read_document.
+      context += 'ATTACHED DOCUMENTS (available for this chat; the AI reads them only when needed):\n';
       for (const doc of selectedDocs) {
-        const docInfo = `Title: ${doc.title}\nFile: ${doc.file_name}\nType: ${doc.type}\n`;
-        if (doc.content_extracted) {
-          context += docInfo + `Content: ${doc.content_extracted}\n\n`;
-        } else {
-          context += docInfo + `Content: ${doc.processing_status === 'completed'
+        const statusNote = doc.content_extracted
+          ? 'content available on demand'
+          : (doc.processing_status === 'completed'
             ? 'No extractable content found'
-            : `Processing status: ${doc.processing_status || 'pending'}`}\n\n`;
-        }
+            : `Processing status: ${doc.processing_status || 'pending'}`);
+        context += `- Title: ${doc.title} | File: ${doc.file_name} | Type: ${doc.type} | ${statusNote}\n`;
       }
+      context += '\n';
     }
 
     if (selectedNotes.length > 0) {
@@ -379,13 +380,20 @@ export const useMessageHandlers = () => {
           aiMessageIdToUpdate: aiMessageIdToUpdate,
           userMessageIdToUpdate: userMessageIdToUpdate,
           onThinkingStep: (step: ThinkingStep) => {
-            // Update the optimistic AI message with new thinking step
+            // Update the optimistic AI message with the new or updated step.
+            // A step keeps its id, so a later 'completed' event replaces the
+            // earlier 'in-progress' version instead of adding a second step.
             setChatMessages(prev => {
               return prev.map(msg => {
                 if (msg.id === optimisticAiMessageId) {
+                  const existing = msg.thinking_steps || [];
+                  const index = existing.findIndex((s: ThinkingStep) => s.id === step.id);
+                  const nextSteps = index >= 0
+                    ? existing.map((s: ThinkingStep, i: number) => (i === index ? { ...s, ...step } : s))
+                    : [...existing, step];
                   return {
                     ...msg,
-                    thinking_steps: [...(msg.thinking_steps || []), step],
+                    thinking_steps: nextSteps,
                     isStreaming: true,
                   };
                 }

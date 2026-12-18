@@ -37,6 +37,7 @@ export const REQUIRES_CONFIRMATION = new Set<string>([
 ]);
 
 export const AUTO_APPROVE = new Set<string>([
+  'read_document',
   'search_web',
   'get_referral_code',
   'db_action:SELECT',
@@ -81,6 +82,7 @@ export function needsConfirmation(toolName: string, args: any): boolean {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const NATIVE_READONLY_KEYS = new Set<string>([
+  'read_document',
   'search_web',
   'get_referral_code',
   'db_action:SELECT'

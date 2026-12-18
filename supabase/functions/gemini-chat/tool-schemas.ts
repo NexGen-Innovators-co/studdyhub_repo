@@ -10,6 +10,29 @@
 
 export const TOOL_SCHEMAS = [
   {
+    name: "read_document",
+    description:
+      "Read the real text of a document attached to this chat session. Long attached documents show only a short preview in the conversation, so call this tool only when the answer needs the document's actual wording, facts, steps, definitions or examples. Pass the document id and either a query (what you need from the document) or a page number. You may call it several times for different parts. Do not call it for small talk or questions that do not need the document. Never claim to have read a part you did not read.",
+    parameters: {
+      type: "object",
+      properties: {
+        document_id: {
+          type: "string",
+          description: "The id of an attached document (shown as 'Document id: ...' in the attached documents section)",
+        },
+        query: {
+          type: "string",
+          description: "What you need from the document, in a few words (topic, term, or question)",
+        },
+        page: {
+          type: "integer",
+          description: "Read a specific page number instead of searching by query",
+        },
+      },
+      required: ["document_id"],
+    },
+  },
+  {
     name: "search_web",
     description:
       "Search the public internet for current information not available in the user's own notes/documents. Use this whenever the user asks to search, look up, google, browse, or find something online — regardless of exact phrasing (e.g. 'web search', 'search the web', 'look that up', 'check online'). Also use it when the user asks about recent events, news, or anything you cannot know from training data.",

@@ -75,12 +75,13 @@ export class StreamingHandler {
     title: string,
     detail: string,
     status: 'pending' | 'in-progress' | 'completed' | 'failed' = 'completed',
-    metadata?: any
+    metadata?: any,
+    stepId?: string
   ) {
     this.sendEvent({
       type: 'thinking_step',
       data: {
-        id: crypto.randomUUID(),
+        id: stepId || crypto.randomUUID(),
         type,
         title,
         detail,
